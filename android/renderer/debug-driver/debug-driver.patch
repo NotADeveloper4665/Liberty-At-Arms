@@ -1,0 +1,96 @@
+--- a/glue/rexglue-sdk-main/src/ui/vulkan/vulkan_presenter.cpp
++++ b/glue/rexglue-sdk-main/src/ui/vulkan/vulkan_presenter.cpp
+@@ -45,8 +45,8 @@
+ 
+ #if REX_PLATFORM_ANDROID
+ #include <rex/ui/surface_android.h>
++#include <SDL3/SDL_system.h>
+ #if defined(LIBERTY_ANDROID_SWAPPY)
+-#include <SDL3/SDL_system.h>
+ #include <swappy/swappyVk.h>
+ #endif
+ #endif
+@@ -115,6 +115,58 @@
+ 
+ namespace rex {
+ namespace gpu_flight = rex::diagnostics::gpu_flight;
++#if REX_PLATFORM_ANDROID
++namespace {
++void ReportPresentedVulkanDriver(const ui::vulkan::VulkanDevice& device) {
++  const auto is_enabled = [](const char* key) {
++    const char* value = std::getenv(key);
++    return value && std::string_view(value) == "1";
++  };
++  static const bool enabled = is_enabled("REX_ANDROID_DEBUG_DRIVER");
++  if (!enabled) return;
++  static std::atomic<bool> reported{false};
++  bool expected = false;
++  if (!reported.compare_exchange_strong(expected, true, std::memory_order_relaxed)) return;
++  const auto* instance = device.vulkan_instance();
++  const auto& vk = instance->functions();
++  VkPhysicalDeviceProperties props{};
++  vk.vkGetPhysicalDeviceProperties(device.physical_device(), &props);
++  VkPhysicalDeviceDriverProperties driver{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
++  if (instance->api_version() >= VK_API_VERSION_1_2 && props.apiVersion >= VK_API_VERSION_1_2 &&
++      vk.vkGetPhysicalDeviceProperties2) {
++    VkPhysicalDeviceProperties2 props2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
++    props2.pNext = &driver;
++    vk.vkGetPhysicalDeviceProperties2(device.physical_device(), &props2);
++  }
++  std::string text = fmt::format("{} | {}\n{}{}driver 0x{:08x} | Vulkan {}.{}.{}",
++      is_enabled("REX_ANDROID_CUSTOM_VULKAN") ? "Custom Vulkan" : "System Vulkan",
++      props.deviceName, driver.driverName, driver.driverName[0] ? " | " : "",
++      props.driverVersion, VK_API_VERSION_MAJOR(props.apiVersion),
++      VK_API_VERSION_MINOR(props.apiVersion), VK_API_VERSION_PATCH(props.apiVersion));
++  REXLOG_INFO("Debug driver (successful game queue-present): {}", text);
++  auto* env = static_cast<JNIEnv*>(SDL_GetAndroidJNIEnv());
++  if (!env || env->ExceptionCheck()) return;
++  if (env->PushLocalFrame(4) < 0) {
++    if (env->ExceptionCheck()) env->ExceptionClear();
++    return;
++  }
++  auto activity = static_cast<jobject>(SDL_GetAndroidActivity());
++  if (activity) {
++    auto cls = env->GetObjectClass(activity);
++    auto show = cls ? env->GetMethodID(cls, "showDriverDebug", "(Ljava/lang/String;)V") : nullptr;
++    if (show && !env->ExceptionCheck()) {
++      // Vulkan names can be arbitrary UTF-8; keep JNI's modified UTF-8 input ASCII.
++      for (char& c : text) if (static_cast<unsigned char>(c) >= 128) c = '?';
++      auto label = env->NewStringUTF(text.c_str());
++      if (label) env->CallVoidMethod(activity, show, label);
++    }
++  }
++  if (env->ExceptionCheck()) env->ExceptionClear();
++  env->PopLocalFrame(nullptr);
++}
++}  // namespace
++#endif
++
+ namespace ui {
+ namespace vulkan {
+ 
+@@ -3021,6 +3073,11 @@
+                 int(present_result), paint_context_.swapchain_is_fifo);
+   }
+   if (present_result == VK_SUCCESS || present_result == VK_SUBOPTIMAL_KHR) {
++#if REX_PLATFORM_ANDROID
++    if (guest_output_image && guest_output_pass_recorded && !selected_generated_frame) {
++      ReportPresentedVulkanDriver(*vulkan_device_);
++    }
++#endif
+     const uint64_t publication = guest_output_properties.provenance.publication_serial;
+     if (selected_generated_frame && !guest_output_pass_recorded) {
+       // A successfully presented fallback clear is not delivery of the pair.
+--- a/glue/rexglue-sdk-main/src/ui/vulkan/vulkan_device.cpp
++++ b/glue/rexglue-sdk-main/src/ui/vulkan/vulkan_device.cpp
+@@ -392,7 +392,9 @@
+       assert_true(supported_extension_count == supported_extensions.size());
+ #if defined(__ANDROID__) && defined(LIBERTY_ANDROID_SWAPPY)
+       const char* swappy_option = std::getenv("REX_ANDROID_SWAPPY_30");
+-      if (with_swapchain && swappy_option && std::strcmp(swappy_option, "1") == 0) {
++      const char* custom_loader = std::getenv("REX_ANDROID_CUSTOM_VULKAN");
++      if ((!custom_loader || std::strcmp(custom_loader, "1") != 0) &&
++          with_swapchain && swappy_option && std::strcmp(swappy_option, "1") == 0) {
+         // RexGlue already enables VK_GOOGLE_display_timing whenever it is
+         // advertised. Register that same extension with AGDK before creating
+         // the VkDevice. Its second query also records the backend selection.
