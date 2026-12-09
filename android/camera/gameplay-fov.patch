@@ -1,0 +1,110 @@
+--- a/glue/rexglue-sdk-main/gta4-recomp/src/gta4_aspect_policy.h
++++ b/glue/rexglue-sdk-main/gta4-recomp/src/gta4_aspect_policy.h
+@@ -184,6 +184,21 @@
+   return 2.0 * std::atan(std::tan(authored_degrees * radians * 0.5) * kReferenceAspect / aspect) /
+          radians;
+ }
++// The option is in horizontal degrees; the title's input is vertical.
++inline double GameplayVerticalFov(double base_vertical, double camera_aspect,
++                                  double extra_horizontal, bool gameplay) noexcept {
++  if (!gameplay || !std::isfinite(base_vertical) || !std::isfinite(camera_aspect) ||
++      !std::isfinite(extra_horizontal) || base_vertical <= 0.0 || base_vertical >= 179.0 ||
++      camera_aspect <= 0.0 || extra_horizontal <= 0.0)
++    return base_vertical;
++  constexpr double half_radians = 3.14159265358979323846 / 360.0;
++  const double horizontal = std::atan(std::tan(base_vertical * half_radians) * camera_aspect) /
++                            half_radians;
++  // Do not shrink an already exceptionally wide projection.
++  if (horizontal >= 165.0) return base_vertical;
++  const double wide = std::min(165.0, horizontal + std::min(10.0, extra_horizontal));
++  return std::atan(std::tan(wide * half_radians) / camera_aspect) / half_radians;
++}
+ // Verified CViewport owners. Its grcViewport member begins at owner + 16.
+ // Deliberately exclude the generic 3D scene, radar, HTML, reflection and shadow views.
+ constexpr bool ScreenCameraOwner(uint32_t vtable) noexcept {
+--- a/glue/rexglue-sdk-main/gta4-recomp/src/gta4_aspect_hooks.cpp
++++ b/glue/rexglue-sdk-main/gta4-recomp/src/gta4_aspect_hooks.cpp
+@@ -13,6 +13,7 @@
+ #include <rex/cvar.h>
+ #include <rex/diagnostics/policy.h>
+ #include <rex/input/absolute_pointer.h>
++#include <rex/input/mnk/encoded_action.h>
+ #include <rex/runtime.h>
+ #include "gta4_init.h"
+ #include "input/context_touch_context.h"
+@@ -21,6 +22,15 @@
+ 
+ REXCVAR_DEFINE_BOOL(gta4_trace_aspect, false, "GTA IV/Diagnostics",
+                     "Bounded camera, UI-layout, and fixed-artwork aspect observations");
++
++#if defined(__ANDROID__)
++constexpr double kDefaultGameplayFovExtra = 5.0;
++#else
++constexpr double kDefaultGameplayFovExtra = 0.0;
++#endif
++REXCVAR_DEFINE_DOUBLE(gta4_gameplay_fov_extra, kDefaultGameplayFovExtra, "GTA IV/Display",
++                      "Extra horizontal degrees for the on-foot and driving camera")
++    .range(0.0, 10.0);
+ 
+ namespace gta4::aspect {
+ namespace {
+@@ -132,6 +142,40 @@
+     return std::nullopt;
+   return double(state.output.width) / state.output.height * width / height;
+ }
++// The presentation flags mirror gta4_touch_guest_hooks.cpp. Read the same
++// encoded retail aim action as gta4_sony_feedback.cpp without touching input.
++bool AllowsGameplayFov(uint8_t* base) {
++  constexpr uint32_t loading = 0x831D5335;
++  constexpr uint32_t cutscene = 0x82B977F0;
++  constexpr uint32_t cutscene_preparing = 0x82B977FC;
++  constexpr uint32_t pause = 0x82BFA144;
++  constexpr uint32_t mode = 0x82B3950C;
++  constexpr uint32_t primary_player = 0x82A98778;
++  constexpr uint32_t player_info_table = 0x82C01C70;
++  constexpr uint32_t aim = 0x82B2A2F0 + 2328 + 6 * 12;
++  if (!Span(base, loading, 1) || !Span(base, cutscene, 4) ||
++      !Span(base, cutscene_preparing, 4) || !Span(base, pause, 1) ||
++      !Span(base, mode, 4) || !Span(base, primary_player, 4) || !Span(base, aim, 3))
++    return false;
++  const auto byte = [base](uint32_t addr) { return *rex::memory::GuestPtr(base, addr); };
++  if (byte(loading) || byte(pause) || Read(base, cutscene) ||
++      Read(base, cutscene_preparing) || Read(base, mode) == 1 ||
++      rex::input::mnk::DecodeActionMagnitude(byte(aim), byte(aim + 2)) > 127)
++    return false;
++  const auto index = Read(base, primary_player);
++  if (index >= 16 || !Span(base, player_info_table + 4 * index, 4)) return false;
++  const auto info = Read(base, player_info_table + 4 * index);
++  return Span(base, info, 1236) && Read(base, info + 1232) == 2;
++}
++
++double ResolvedScreenFov(uint8_t* base, double authored, double output_aspect,
++                         double camera_aspect) {
++  const double vertical = ExpandVerticalFov(authored, output_aspect);
++  const double extra = REXCVAR_GET(gta4_gameplay_fov_extra);
++  return GameplayVerticalFov(vertical, camera_aspect, extra,
++                             extra > 0.0 && AllowsGameplayFov(base));
++}
++
+ UiContext MakeContext(UiRole role, Point anchor) {
+   const auto state = Output();
+   const auto transform = role == UiRole::kMenuBody ? MenuBodyLayout(state.output, anchor.y)
+@@ -406,7 +450,8 @@
+   const auto screen_aspect = screen ? CameraAspect(base, viewport) : std::optional<double>{};
+   const double aspect = screen_aspect ? *screen_aspect : query.f1.f64;
+   const double authored = Float(base, viewport + 696);
+-  const double fov = screen ? ExpandVerticalFov(authored, state.output.aspect()) : authored;
++  const double fov = screen_aspect ? ResolvedScreenFov(base, authored, state.output.aspect(), aspect)
++                                   : screen ? ExpandVerticalFov(authored, state.output.aspect()) : authored;
+   if (!std::isfinite(fov) || !std::isfinite(aspect) || fov <= 0 || fov >= 179 || aspect <= 0)
+     return;
+   constexpr double half_radians = 3.14159265358979323846 / 360.0;
+@@ -544,7 +589,7 @@
+   if (aspect && Span(base, viewport + 696, 4, true)) {
+     authored = Read(base, viewport + 696);
+     const double original = std::bit_cast<float>(authored);
+-    const double resolved = ExpandVerticalFov(original, state.output.aspect());
++    const double resolved = ResolvedScreenFov(base, original, state.output.aspect(), *aspect);
+     changed = std::isfinite(resolved) && resolved != original;
+     if (changed)
+       Float(base, viewport + 696, resolved);
