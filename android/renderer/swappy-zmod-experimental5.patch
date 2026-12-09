@@ -1,0 +1,262 @@
+diff --git a/glue/rexglue-sdk-main/include/rex/ui/vulkan/presenter.h b/glue/rexglue-sdk-main/include/rex/ui/vulkan/presenter.h
+index 1669d27..7438f01 100644
+--- a/glue/rexglue-sdk-main/include/rex/ui/vulkan/presenter.h
++++ b/glue/rexglue-sdk-main/include/rex/ui/vulkan/presenter.h
+@@ -225,6 +225,11 @@ class VulkanPresenter final : public Presenter {
+                               bool& is_8bpc_out_ref) override;
+ 
+   PaintResult PaintAndPresentImpl(bool execute_ui_drawers) override;
++ public:
++  // Read only by the existing exclusive paint owner.
++  bool SwappyOwnsHostFramePacing() const { return paint_context_.swappy_active; }
++
++ private:
+   bool UsesExplicitPaintDemand() const override { return true; }
+ 
+  private:
+@@ -569,6 +574,7 @@ class VulkanPresenter final : public Presenter {
+ 
+     VkSurfaceKHR vulkan_surface = VK_NULL_HANDLE;
+     uint32_t present_queue_family = UINT32_MAX;
++    bool swappy_active = false;
+     VkSwapchainKHR swapchain = VK_NULL_HANDLE;
+     VkExtent2D swapchain_extent = {};
+     bool swapchain_is_fifo = false;
+diff --git a/glue/rexglue-sdk-main/src/ui/CMakeLists.txt b/glue/rexglue-sdk-main/src/ui/CMakeLists.txt
+index 377172d..eb1ab2e 100644
+--- a/glue/rexglue-sdk-main/src/ui/CMakeLists.txt
++++ b/glue/rexglue-sdk-main/src/ui/CMakeLists.txt
+@@ -125,6 +125,18 @@ elseif(CMAKE_SYSTEM_NAME STREQUAL "iOS")
+     target_link_libraries(rexui PRIVATE "-framework UIKit" "-framework QuartzCore")
+ elseif(ANDROID)
+     target_link_libraries(rexui PRIVATE android)
++    set(LIBERTY_ANDROID_SWAPPY_AAR_DIR "$ENV{LIBERTY_ANDROID_SWAPPY_AAR_DIR}" CACHE PATH
++        "Unpacked official games-frame-pacing 2.1.3 AAR (empty disables Swappy)")
++    if(LIBERTY_ANDROID_SWAPPY_AAR_DIR)
++        set(swappy_prefab "${LIBERTY_ANDROID_SWAPPY_AAR_DIR}/prefab/modules/swappy_static")
++        set(swappy_archive "${swappy_prefab}/libs/android.${ANDROID_ABI}/libswappy_static.a")
++        if(NOT EXISTS "${swappy_archive}" OR NOT EXISTS "${swappy_prefab}/include/swappy/swappyVk.h")
++            message(FATAL_ERROR "Incomplete AGDK Swappy Prefab archive for ${ANDROID_ABI}")
++        endif()
++        target_include_directories(rexui PRIVATE "${swappy_prefab}/include")
++        target_link_libraries(rexui PRIVATE "${swappy_archive}" log dl)
++        target_compile_definitions(rexui PRIVATE LIBERTY_ANDROID_SWAPPY=1)
++    endif()
+ endif()
+ 
+ # FSR 1 EASU/RCAS is implemented by checked-in shader bytecode and does not
+diff --git a/glue/rexglue-sdk-main/src/ui/presenter.cpp b/glue/rexglue-sdk-main/src/ui/presenter.cpp
+index c81f558..833ce4f 100644
+--- a/glue/rexglue-sdk-main/src/ui/presenter.cpp
++++ b/glue/rexglue-sdk-main/src/ui/presenter.cpp
+@@ -22,6 +22,9 @@
+ #include <rex/platform.h>
+ #include <rex/ui/presenter.h>
+ #include <rex/ui/window.h>
++#if REX_PLATFORM_ANDROID && defined(LIBERTY_ANDROID_SWAPPY)
++#include <rex/ui/vulkan/presenter.h>
++#endif
+ 
+ #if defined(REX_HAS_FIDELITYFX_RUNTIME) && REX_HAS_FIDELITYFX_RUNTIME
+ #include <ffx_api/ffx_api.h>
+@@ -1802,24 +1805,36 @@ Presenter::PaintResult Presenter::PaintAndPresent(bool execute_ui_drawers) {
+   assert_true(surface_paint_connection_state_ == SurfacePaintConnectionState::kConnectedPaintable);
+   SurfacePaintConnectionState connection_state_before = surface_paint_connection_state_;
+   const uint32_t fps = host_frame_rate_limit_.load(std::memory_order_relaxed);
+-  frame_pacer_.Configure(fps, FramePacerNowNs());
+-  PollPresentationTiming();
+-  const auto display_target = DisplayLinkTargetNs();
+-  if (display_target && !*display_target) return PaintResult::kNotPresented;
+-  pacing_attempt_ = display_target
+-      ? frame_pacer_.PlanForDisplay(FramePacerNowNs(), *display_target)
+-      : frame_pacer_.Plan(FramePacerNowNs());
+-  if (pacing_attempt_.delay_ns) {
+-    if (display_target) return PaintResult::kNotPresented;
+-    paint_retry_delay_ns_.store(pacing_attempt_.delay_ns, std::memory_order_relaxed);
+-    return PaintResult::kNotPresentedRetry;
++  bool backend_owns_pacing = false;
++#if REX_PLATFORM_ANDROID && defined(LIBERTY_ANDROID_SWAPPY)
++  if (const auto* vulkan = dynamic_cast<const vulkan::VulkanPresenter*>(this)) {
++    backend_owns_pacing = vulkan->SwappyOwnsHostFramePacing();
++  }
++#endif
++  if (backend_owns_pacing) {
++    // Fallback to the direct presenter starts a fresh software deadline.
++    frame_pacer_.Reset();
++    pacing_attempt_ = {};
++  } else {
++    frame_pacer_.Configure(fps, FramePacerNowNs());
++    PollPresentationTiming();
++    const auto display_target = DisplayLinkTargetNs();
++    if (display_target && !*display_target) return PaintResult::kNotPresented;
++    pacing_attempt_ = display_target
++        ? frame_pacer_.PlanForDisplay(FramePacerNowNs(), *display_target)
++        : frame_pacer_.Plan(FramePacerNowNs());
++    if (pacing_attempt_.delay_ns) {
++      if (display_target) return PaintResult::kNotPresented;
++      paint_retry_delay_ns_.store(pacing_attempt_.delay_ns, std::memory_order_relaxed);
++      return PaintResult::kNotPresentedRetry;
++    }
+   }
+   paint_retry_delay_ns_.store(1'000'000, std::memory_order_relaxed);
+   const uint64_t paint_begin_ns = FramePacerNowNs();
+   PaintResult result = PaintAndPresentImpl(execute_ui_drawers);
+   if (result == PaintResult::kPresented || result == PaintResult::kPresentedSuboptimal) {
+     const uint64_t queue_end_ns = FramePacerNowNs();
+-    frame_pacer_.Queued(queue_end_ns);
++    if (!backend_owns_pacing) frame_pacer_.Queued(queue_end_ns);
+     ++host_rate_trace_count_;
+     if (rex::diagnostics::IsEnabled(rex::diagnostics::Category::kPresenter)) {
+       REXLOG_INFO("FramePacer point=queued count={} fps={} slot-ns={} paint-begin-ns={} "
+diff --git a/glue/rexglue-sdk-main/src/ui/vulkan/vulkan_device.cpp b/glue/rexglue-sdk-main/src/ui/vulkan/vulkan_device.cpp
+index 329a871..677b899 100644
+--- a/glue/rexglue-sdk-main/src/ui/vulkan/vulkan_device.cpp
++++ b/glue/rexglue-sdk-main/src/ui/vulkan/vulkan_device.cpp
+@@ -29,6 +29,11 @@
+ #include <rex/ui/vulkan/device.h>
+ #include <rex/ui/vulkan/native_queue_policy.h>
+ 
++#if defined(__ANDROID__) && defined(LIBERTY_ANDROID_SWAPPY)
++// RexGlue must set its Vulkan platform/beta macros before AGDK includes vulkan.h.
++#include <swappy/swappyVk.h>
++#endif
++
+ #include "graphics/gta4_native/temporal/dlss_bootstrap.h"
+ 
+ REXCVAR_DEFINE_BOOL(vulkan_command_counters, false, "UI/Vulkan",
+@@ -385,6 +390,26 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
+         return nullptr;
+       }
+       assert_true(supported_extension_count == supported_extensions.size());
++#if defined(__ANDROID__) && defined(LIBERTY_ANDROID_SWAPPY)
++      const char* swappy_option = std::getenv("REX_ANDROID_SWAPPY_30");
++      if (with_swapchain && swappy_option && std::strcmp(swappy_option, "1") == 0) {
++        // RexGlue already enables VK_GOOGLE_display_timing whenever it is
++        // advertised. Register that same extension with AGDK before creating
++        // the VkDevice. Its second query also records the backend selection.
++        for (auto& extension : supported_extensions) {
++          if (std::strcmp(extension.extensionName, VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME)) continue;
++          uint32_t required_count = 0;
++          SwappyVk_determineDeviceExtensions(physical_device, 1, &extension, &required_count, nullptr);
++          if (required_count == 1) {
++            char name[VK_MAX_EXTENSION_NAME_SIZE]{};
++            char* name_ptr = name;
++            SwappyVk_determineDeviceExtensions(physical_device, 1, &extension, &required_count,
++                                               &name_ptr);
++          }
++          break;
++        }
++      }
++#endif
+ #if defined(__ANDROID__)
+       {
+         std::string names;
+diff --git a/glue/rexglue-sdk-main/src/ui/vulkan/vulkan_presenter.cpp b/glue/rexglue-sdk-main/src/ui/vulkan/vulkan_presenter.cpp
+index 541be7e..010def2 100644
+--- a/glue/rexglue-sdk-main/src/ui/vulkan/vulkan_presenter.cpp
++++ b/glue/rexglue-sdk-main/src/ui/vulkan/vulkan_presenter.cpp
+@@ -45,6 +45,10 @@
+ 
+ #if REX_PLATFORM_ANDROID
+ #include <rex/ui/surface_android.h>
++#if defined(LIBERTY_ANDROID_SWAPPY)
++#include <SDL3/SDL_system.h>
++#include <swappy/swappyVk.h>
++#endif
+ #endif
+ #if REX_PLATFORM_GNU_LINUX
+ #include <rex/ui/surface_gnulinux.h>
+@@ -865,6 +869,45 @@ VulkanPresenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(Surface& new_su
+   last_refresh_query_host_ns_ = display_refresh_ns_ = 0;
+   display_timing_available_ = vulkan_device_->extensions().ext_GOOGLE_display_timing &&
+       dfn.vkGetPastPresentationTimingGOOGLE && dfn.vkGetRefreshCycleDurationGOOGLE;
++#if REX_PLATFORM_ANDROID && defined(LIBERTY_ANDROID_SWAPPY)
++  // Prefer the extension-backed AGDK path when the normal loader and a FIFO
++  // window swapchain are available. Never combine the two timing owners.
++  const char* swappy_option = std::getenv("REX_ANDROID_SWAPPY_30");
++  if (swappy_option && swappy_option[0] == '1' && swappy_option[1] == '\0' &&
++      display_timing_available_ && paint_context_.swapchain_is_fifo &&
++      paint_context_.present_queue_family == vulkan_device_->queue_family_graphics_compute() &&
++      new_surface.GetType() == Surface::kTypeIndex_AndroidNativeWindow) {
++    auto* env = static_cast<JNIEnv*>(SDL_GetAndroidJNIEnv());
++    if (env && !env->ExceptionCheck()) {
++      auto activity = static_cast<jobject>(SDL_GetAndroidActivity());
++      if (activity && !env->ExceptionCheck()) {
++        const auto queue = vulkan_device_->AcquireQueue(paint_context_.present_queue_family, 0);
++        SwappyVk_setQueueFamilyIndex(device, queue.queue(), paint_context_.present_queue_family);
++        uint64_t refresh_ns = 0;
++        const bool initialized = SwappyVk_initAndGetRefreshCycleDuration(
++            env, activity, vulkan_device_->physical_device(), device, paint_context_.swapchain,
++            &refresh_ns);
++        if (initialized && !env->ExceptionCheck() && refresh_ns != 0) {
++          auto& window_surface = static_cast<const AndroidNativeWindowSurface&>(new_surface);
++          SwappyVk_setWindow(device, paint_context_.swapchain, window_surface.window());
++          SwappyVk_setAutoSwapInterval(false);
++          SwappyVk_setSwapIntervalNS(device, paint_context_.swapchain, SWAPPY_SWAP_30FPS);
++          paint_context_.swappy_active = true;
++          display_timing_available_ = false;
++        } else if (initialized) {
++          SwappyVk_destroySwapchain(device, paint_context_.swapchain);
++        }
++      }
++      if (env->ExceptionCheck()) {
++        env->ExceptionClear();
++      }
++      if (activity) {
++        env->DeleteLocalRef(activity);
++      }
++    }
++  }
++  REXLOG_INFO("VulkanPresenter: Android Swappy 30={}", paint_context_.swappy_active);
++#endif
+   REXLOG_INFO("FramePacer swapchain-epoch={} display-timing={} source=presenter single-owner=true",
+               diagnostic_swapchain_epoch_, display_timing_available_);
+ 
+@@ -1572,6 +1615,12 @@ VkSwapchainKHR VulkanPresenter::PaintContext::PrepareForSwapchainRetirement() {
+   swapchain_probe_enabled = false;
+   // The old swapchain must be destroyed externally.
+   VkSwapchainKHR old_swapchain = swapchain;
++#if REX_PLATFORM_ANDROID && defined(LIBERTY_ANDROID_SWAPPY)
++  if (swappy_active) {
++    SwappyVk_destroySwapchain(vulkan_device->device(), old_swapchain);
++    swappy_active = false;
++  }
++#endif
+   swapchain = nullptr;
+   return old_swapchain;
+ }
+@@ -2949,7 +2998,16 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
+   {
+     const VulkanDevice::Queue::Acquisition queue_acquisition =
+         vulkan_device_->AcquireQueue(paint_context_.present_queue_family, 0);
++#if REX_PLATFORM_ANDROID && defined(LIBERTY_ANDROID_SWAPPY)
++    if (paint_context_.swappy_active) {
++      // Swappy submits itself. A non-success VkResult must be handled by the
++      // existing recovery path, not retried against the same semaphore.
++      present_result = SwappyVk_queuePresent(queue_acquisition.queue(), &present_info);
++    } else
++#endif
++    {
+     present_result = dfn.vkQueuePresentKHR(queue_acquisition.queue(), &present_info);
++    }
+   }
+   if (rex::diagnostics::IsEnabled(rex::diagnostics::Category::kPresenter)) {
+     REXLOG_INFO("FramePacer point=submit epoch={} id={} serial={} frame={} fps={} "
+diff --git a/os/android/app/build.gradle.kts b/os/android/app/build.gradle.kts
+index e4a8efe..fd6c409 100644
+--- a/os/android/app/build.gradle.kts
++++ b/os/android/app/build.gradle.kts
+@@ -27,6 +27,13 @@ require(libertyGpu == "adreno" || libertyGpu == "mali") {
+     "-PlibertyGpu must be 'adreno' or 'mali', got '$libertyGpu'"
+ }
+ 
++// Match the opt-in native CMake build with its pinned AGDK Android artifact.
++dependencies {
++    if (!System.getenv("LIBERTY_ANDROID_SWAPPY_AAR_DIR").isNullOrBlank()) {
++        implementation("androidx.games:games-frame-pacing:2.1.3")
++    }
++}
++
+ android {
+     namespace   = "com.libertyrecomp"
+     compileSdk  = 35
