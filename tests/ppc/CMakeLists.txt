@@ -1,6 +1,5 @@
 set(LIBERTY_XENON_RECOMP "" CACHE FILEPATH "Host XenonRecomp executable, built with Clang")
 set(LIBERTY_XENON_SOURCE "" CACHE PATH "Pinned XenonRecomp source with its submodules")
-option(LIBERTY_PPC_SMOKE_STATIC_ANDROID "Link the fixture statically for QEMU user-mode" OFF)
 set(upstream_context "${LIBERTY_XENON_SOURCE}/XenonUtils/ppc_context.h")
 set(simde_include "${LIBERTY_XENON_SOURCE}/thirdparty/simde")
 if(NOT EXISTS "${LIBERTY_XENON_RECOMP}" OR NOT EXISTS "${upstream_context}" OR

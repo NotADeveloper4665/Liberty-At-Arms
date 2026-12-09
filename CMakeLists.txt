@@ -16,7 +16,12 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 set(THREADS_PREFER_PTHREAD_FLAG ON)
 find_package(Threads REQUIRED)
 
-add_library(liberty_runtime STATIC src/kernel/xboxkrnl.cpp src/kernel/rtl_memory.cpp src/xam/xam.cpp)
+add_library(liberty_runtime STATIC
+  src/kernel/xboxkrnl.cpp
+  src/kernel/rtl_memory.cpp
+  src/kernel/guest_tls.cpp
+  src/xam/xam.cpp
+)
 set_target_properties(liberty_runtime PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_include_directories(liberty_runtime PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_link_libraries(liberty_runtime PUBLIC Threads::Threads)
@@ -48,6 +53,17 @@ if(LIBERTY_GRAPHICS)
 endif()
 
 include(CTest)
+option(LIBERTY_PPC_SMOKE_STATIC_ANDROID "Link Android smoke executables statically for QEMU user-mode" OFF)
+if(BUILD_TESTING)
+  add_executable(liberty_guest_tls_smoke tests/guest_tls_smoke.cpp)
+  target_link_libraries(liberty_guest_tls_smoke PRIVATE liberty_runtime)
+  if(ANDROID AND LIBERTY_PPC_SMOKE_STATIC_ANDROID)
+    target_link_options(liberty_guest_tls_smoke PRIVATE -static)
+  endif()
+  if(NOT CMAKE_CROSSCOMPILING OR CMAKE_CROSSCOMPILING_EMULATOR)
+    add_test(NAME liberty_guest_tls_smoke COMMAND liberty_guest_tls_smoke)
+  endif()
+endif()
 if(BUILD_TESTING AND NOT ANDROID)
   add_executable(liberty_smoke tests/runtime_smoke.cpp)
   target_link_libraries(liberty_smoke PRIVATE liberty_runtime)
