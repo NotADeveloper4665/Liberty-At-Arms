@@ -1,0 +1,47 @@
+--- a/glue/rexglue-sdk-main/thirdparty/sdl3/src/audio/aaudio/SDL_aaudio.c
++++ b/glue/rexglue-sdk-main/thirdparty/sdl3/src/audio/aaudio/SDL_aaudio.c
+@@ -42,6 +42,8 @@
+     size_t processed_bytes;
+     SDL_Semaphore *semaphore;
+     SDL_AtomicInt error_callback_triggered;
++    SDL_AtomicInt output_underflow_frames;
++    Uint64 next_underflow_report_ns;
+ };
+ 
+ // Debug
+@@ -151,7 +153,8 @@
+         hidden->callback_bytes += size;
+ 
+         if (size < callback_bytes) {
+-            LOGI("Audio playback underflow, missed %zu frames", (callback_bytes - size) / framesize);
++            SDL_AddAtomicInt(&hidden->output_underflow_frames,
++                             (int)((callback_bytes - size) / framesize));
+             SDL_memset(&output[size], device->silence_value, (callback_bytes - size));
+         }
+     }
+@@ -240,6 +243,16 @@
+     } else {
+         SDL_MemoryBarrierRelease();
+         hidden->processed_bytes += buflen;
++        // Report on the SDL feeder, never from the AAudio data callback.
++        if (SDL_GetAtomicInt(&hidden->output_underflow_frames) > 0) {
++            const Uint64 now = SDL_GetTicksNS();
++            if (now >= hidden->next_underflow_report_ns) {
++                const int frames = SDL_SetAtomicInt(&hidden->output_underflow_frames, 0);
++                hidden->next_underflow_report_ns = now + SDL_NS_PER_SECOND;
++                SDL_LogWarn(SDL_LOG_CATEGORY_AUDIO,
++                            "audio-device-underflow: SDL AAudio ring missed %d frames", frames);
++            }
++        }
+     }
+     return true;
+ }
+@@ -314,6 +327,8 @@
+     aaudio_result_t res;
+ 
+     SDL_SetAtomicInt(&hidden->error_callback_triggered, 0);
++    SDL_SetAtomicInt(&hidden->output_underflow_frames, 0);
++    hidden->next_underflow_report_ns = SDL_GetTicksNS() + SDL_NS_PER_SECOND;
+ 
+     AAudioStreamBuilder *builder = NULL;
+     res = ctx.AAudio_createStreamBuilder(&builder);
