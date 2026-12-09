@@ -1,0 +1,596 @@
+--- a/glue/rexglue-sdk-main/src/graphics/gta4_native/graphics_system.h
++++ b/glue/rexglue-sdk-main/src/graphics/gta4_native/graphics_system.h
+@@ -1929,6 +1929,7 @@
+                          size_t command_index) const;
+   bool IsHoveGantryGeometryCandidate(const NativeCommand& command) const;
+   bool RecordNativeFrame(VkCommandBuffer command_buffer, uint32_t width, uint32_t height,
++                         uint32_t output_width, uint32_t output_height,
+                          VkImage presenter_image, VkImageView presenter_view,
+                          uint32_t submitted_frame,
+                          const std::shared_ptr<const NativeTextureResource>& present_source,
+@@ -2555,6 +2556,24 @@
+   void SubmitTemporalFrame();
+   void DiscardTemporalFrame();
+   void DestroyTemporalResources();
++  struct SpatialHudImage {
++    temporal::Image image{};
++    VkDeviceMemory memory = VK_NULL_HANDLE;
++  };
++  struct SpatialHudSlot {
++    SpatialHudImage draw;
++    SpatialHudImage resolved;
++  };
++  std::array<SpatialHudSlot, NativeFrameContextRing::kSlotCount> spatial_hud_slots_{};
++  static void DestroySpatialHudImage(const ui::vulkan::VulkanDevice*, SpatialHudImage&);
++  bool EnsureSpatialHudImage(const ui::vulkan::VulkanDevice*, SpatialHudImage&,
++                             VkFormat, uint32_t, uint32_t);
++  bool BeginSpatialHud(VkCommandBuffer, NativeSurfaceImage&, uint32_t, uint32_t,
++                       SpatialHudImage&);
++  bool ReplaySpatialHud(VkCommandBuffer, std::span<const NativeCommand>,
++                        const NativeSurfaceImage&, NativeFrameResources&, temporal::Image&);
++  temporal::Image* FinishSpatialHud(VkCommandBuffer, SpatialHudSlot&,
++                                    const NativeTextureImage&);
+   bool ReplayTemporalDisplayDraw(VkCommandBuffer, const NativeCommand&,
+                                 const NativeRenderingTarget&, NativeFrameResources&);
+   bool ReplayTemporalDraw(VkCommandBuffer, const NativeCommand&,
+--- a/glue/rexglue-sdk-main/src/graphics/gta4_native/graphics_system.cpp
++++ b/glue/rexglue-sdk-main/src/graphics/gta4_native/graphics_system.cpp
+@@ -30,6 +30,7 @@
+ #include "temporal/camera_math.h"
+ #include "temporal/sampling.h"
+ #include "../gta4_metal/temporal/draw_policy.h"
++#include "spatial_hud_policy.h"
+ #include "../gta4_metal/temporal/composite_contract.h"
+ #include "../gta4_metal/temporal/projection.h"
+ 
+@@ -167,6 +168,14 @@
+ 
+ 
+ 
++
++#if defined(__ANDROID__)
++constexpr bool kDefaultSpatialHud1080 = true;
++#else
++constexpr bool kDefaultSpatialHud1080 = false;
++#endif
++REXCVAR_DEFINE_BOOL(gta4_spatial_hud_1080, kDefaultSpatialHud1080, "GTA IV/Graphics/Native Renderer",
++                    "Replay the stock HUD at 1080p over a 720p scene when safe");
+ 
+ REXCVAR_DEFINE_STRING(gta4_depth_handoff_transport, "buffer", "GTA IV/Graphics/Native Renderer",
+                       "Forward-depth handoff transport: proven buffer stencil preservation, or "
+@@ -23156,6 +23165,7 @@
+ }
+ 
+ #include "temporal/native_renderer.inc"
++#include "spatial_hud.inc"
+ 
+ bool Gta4NativeGraphicsSystem::BindUboConstantBanks(VkCommandBuffer command_buffer,
+                                                     VkPipelineLayout layout,
+@@ -29864,7 +29874,8 @@
+ }
+ 
+ bool Gta4NativeGraphicsSystem::RecordNativeFrame(
+-    VkCommandBuffer command_buffer, uint32_t width, uint32_t height, VkImage presenter_image,
++    VkCommandBuffer command_buffer, uint32_t width, uint32_t height,
++    uint32_t output_width, uint32_t output_height, VkImage presenter_image,
+     VkImageView presenter_view, uint32_t submitted_frame,
+     const std::shared_ptr<const NativeTextureResource>& present_source,
+     const std::shared_ptr<const EnvironmentalDataV2>& environmental_data, bool hdr_output,
+@@ -30259,7 +30270,12 @@
+       CachedDiagnosticsEnabled(rex::diagnostics::Category::kNativeProbes) &&
+       (REXCVAR_GET(gta4_trace_cloud_frames) != 0 || REXCVAR_GET(gta4_trace_water_frames) != 0 ||
+        REXCVAR_GET(gta4_trace_water_hud_frames) != 0);
+-  if ((diagnostic_frame || render_capture_armed) && present_source) {
++  const bool spatial_hud_requested = REXCVAR_GET(gta4_spatial_hud_1080) && !hdr_output &&
++      !temporal_frame_prepared_ && output_height == 1080 && present_source &&
++      present_source->info.height + 1 == 720 &&
++      rex::cvar::Query<std::string>("gta4_native_upscaler") == "native";
++  ResolveCommand spatial_hud_resolve{};
++  if ((diagnostic_frame || render_capture_armed || spatial_hud_requested) && present_source) {
+     for (size_t index = 0; index < current_frame_.size(); ++index) {
+       const NativeCommand& pending = current_frame_[index];
+       if (pending.type != CommandType::kResolve || !pending.resolve_destination ||
+@@ -30270,6 +30286,7 @@
+       std::memcpy(&resolve, pending.bytes.data(), sizeof(resolve));
+       final_present_source_handle = resolve.source.handle;
+       final_present_resolve_index = index;
++      spatial_hud_resolve = resolve;
+     }
+   }
+   constexpr uint64_t kCloudVertexShaderHash = 0x0421316FC8CF1313ull;
+@@ -30483,6 +30500,70 @@
+   constexpr uint64_t kWaterPixelShaderLiveHash = 0xC64FD3C169FB7A5Aull;
+   constexpr uint64_t kImmediateUiVertexShaderHash = 0x2668E8F9BB250542ull;
+   constexpr uint64_t kImmediateUiPixelShaderHash = 0xB9589DA9F4B1770Full;
++  spatial_hud::Plan spatial_hud_plan;
++  auto* spatial_slot = active_frame_slot_ < spatial_hud_slots_.size()
++      ? &spatial_hud_slots_[active_frame_slot_] : nullptr;
++  NativeSurfaceImage* spatial_source = nullptr;
++  bool spatial_hud_final_resolve = false;
++  bool spatial_hud_replayed = false;
++  size_t spatial_hud_upload_bytes = 0;
++  std::vector<NativeCommand> spatial_hud_commands;
++  if (spatial_hud_requested && spatial_slot && final_present_source_handle &&
++      !(spatial_hud_resolve.flags & 0x300u) && (spatial_hud_resolve.flags & 7u) != 4 &&
++      !NativeResolveExponent(spatial_hud_resolve.flags) && !spatial_hud_resolve.parameters_valid &&
++      !spatial_hud_resolve.destination_level && !spatial_hud_resolve.destination_slice_or_face &&
++      (!spatial_hud_resolve.destination_point_valid ||
++       (!spatial_hud_resolve.destination_point.x && !spatial_hud_resolve.destination_point.y))) {
++    for (size_t i = 0; i < final_present_resolve_index; ++i) {
++      const auto& cmd = current_frame_[i];
++      if (cmd.type == CommandType::kResolve || cmd.type == CommandType::kClear ||
++          cmd.type == CommandType::kResourceUnlock || cmd.type == CommandType::kReleaseResource ||
++          cmd.type == CommandType::kDepthSurfaceHandoff ||
++          cmd.type == CommandType::kDeviceDestroyed ||
++          cmd.type == CommandType::kRegisterVirtualResource) {
++        // These can change the baseline color or a sampled resource before
++        // deferred replay. Another verified scene composite may restart the plan.
++        if (spatial_hud_plan.first != SIZE_MAX)
++          spatial_hud_plan.Add(i, spatial_hud::Event::Unsupported);
++        continue;
++      }
++      if (cmd.type != CommandType::kDrawPrimitive && cmd.type != CommandType::kDrawPrimitiveUp &&
++          cmd.type != CommandType::kDrawIndexedPrimitive) continue;
++      if (!cmd.pipeline_state ||
++          cmd.pipeline_state->render_targets[0].handle != final_present_source_handle) {
++        if (spatial_hud_plan.first != SIZE_MAX)
++          spatial_hud_plan.Add(i, spatial_hud::Event::Unsupported);
++        continue;
++      }
++      const auto& state = cmd.fixed_function_state;
++      if (!(state.color_write_mask & 0xFu)) continue;
++      const auto* vs = cmd.pipeline_state->vertex_shader_resource;
++      const auto* ps = cmd.pipeline_state->pixel_shader_resource;
++      if (ps && cmd.render_phase == RenderPhase::kCompositePostFx &&
++          gta4_metal::temporal::CompositeForShader(ps->hash) && !state.blend_enable) {
++        spatial_hud_plan.Add(i, spatial_hud::Event::Scene);
++        continue;
++      }
++      const bool self_read = std::any_of(cmd.textures.begin(), cmd.textures.end(),
++          [&](const auto& texture) {
++            return texture && (texture->handle == final_present_source_handle ||
++                                texture->generation == present_source->generation);
++          });
++      // An Xbox write mask may enable unbound MRTs (often 0xFFFF). The
++      // realized draw's attachment mask, checked during replay capture,
++      // is authoritative; raw high mask bits alone don't mean an MRT write.
++      if (state.depth_enable || state.stencil_enable || self_read || !vs || !ps) {
++        spatial_hud_plan.Add(i, spatial_hud::Event::Unsupported);
++      } else if (vs->hash == kImmediateUiVertexShaderHash && ps->hash == kImmediateUiPixelShaderHash) {
++        spatial_hud_plan.Add(i, spatial_hud::Event::Hud);
++      } else {
++        spatial_hud_plan.Add(i, spatial_hud::Event::Paint);
++      }
++    }
++  }
++  const bool spatial_hud_bounded = spatial_hud_plan.Ready() && spatial_hud_plan.draws <= 96;
++  const size_t spatial_hud_first = spatial_hud_bounded ? spatial_hud_plan.first : SIZE_MAX;
++  if (spatial_hud_bounded) spatial_hud_commands.reserve(spatial_hud_plan.draws);
+   std::vector<size_t> primary_water_draw_indices;
+   std::vector<size_t> primary_immediate_ui_draw_indices;
+   if (CachedDiagnosticsEnabled(rex::diagnostics::Category::kNativeProbes) &&
+@@ -32660,6 +32741,14 @@
+       }
+       if (tv_probe_selected) RecordTvResolve(command_buffer,command,4);
+       bool high_precision_written = false;
++      // At the final resolve the ordinary 720p image is still intact. Replay
++      // a proven HUD tail in one render pass to avoid flushing Mali's tiles
++      // after every button, icon, or text draw.
++      if (command_index == final_present_resolve_index && spatial_source &&
++          !rendering && spatial_hud_commands.size() == spatial_hud_plan.draws) {
++        spatial_hud_replayed = ReplaySpatialHud(command_buffer, spatial_hud_commands,
++            *spatial_source, resources, spatial_slot->draw.image);
++      }
+       const bool resolve_recorded =
+           RecordResolve(command_buffer, command, submitted_frame,
+                         requested_high_precision_destination, &high_precision_written,
+@@ -32855,6 +32944,13 @@
+         }
+         if (resolve_matches_present && (resolve.flags & 7) != 4) {
+           NativeSurfaceImage* resolved_source = GetOrCreateSurfaceImage(resolve.source, false);
++          if (command_index == final_present_resolve_index && spatial_hud_replayed &&
++              spatial_source && resolve_recorded && resolved_source == spatial_source) {
++            const auto& r = resolve.source_rectangle;
++            spatial_hud_final_resolve = !resolve.source_rectangle_valid ||
++                (!r.left && !r.top && r.right == int32_t(spatial_source->logical_width) &&
++                 r.bottom == int32_t(spatial_source->logical_height));
++          }
+           if (temporal_display_ready_ && resolved_source == temporal_composite_source_ && present_source)
+             temporal_display_present_generation_ = present_source->generation;
+           if (resolved_source && resolved_source->format == VK_FORMAT_R16G16B16A16_SFLOAT &&
+@@ -33318,6 +33414,10 @@
+             trace_sequence, submitted_frame, command_index, CommandTypeName(command.type));
+       }
+       continue;
++    }
++    if (target.uses_presenter) {
++      target.width = output_width;
++      target.height = output_height;
+     }
+     if (target.uses_presenter && !temporal_presenter_acquired_) {
+       if (rendering) { end_rendering(__LINE__); rendering = false; }
+@@ -35063,7 +35163,10 @@
+       if (rendering) { end_rendering(__LINE__); rendering = false; }
+       if (!ResolveTemporalScene(command_buffer, command, target, resources)) return false;
+     }
+-    if (!rendering || !targets_equal(active_target, target)) {
++    const bool begin_spatial_hud = command_index == spatial_hud_first &&
++        target.color_surfaces[0] && target.color_attachment_mask == 1 &&
++        !target.depth_stencil_attachment_active;
++    if (!rendering || !targets_equal(active_target, target) || begin_spatial_hud) {
+       if (rendering) {
+         // TEMP: classify why consecutive draws split the rendering scope.
+         uint32_t why = 0;
+@@ -35145,6 +35248,12 @@
+                                  "recorded=false reason=placement-materialization");
+         continue;
+       }
++      // Copy only after eDRAM alias materialization has prepared this draw's
++      // actual attachment; the raw surface can still hold obsolete contents.
++      if (begin_spatial_hud && target.color_surfaces[0]->aspect_content.Has(VK_IMAGE_ASPECT_COLOR_BIT) &&
++          BeginSpatialHud(command_buffer, *target.color_surfaces[0], output_width,
++                          output_height, spatial_slot->draw))
++        spatial_source = target.color_surfaces[0];
+       if (pending_scene_checkpoint != scene_write_checkpoint_ordinals.end() &&
+           pending_scene_checkpoint->second == 1 && target.color_surfaces[0] &&
+           target.color_surfaces[0]->format == VK_FORMAT_R16G16B16A16_SFLOAT &&
+@@ -36296,7 +36405,7 @@
+       // Identical consecutive UP draws (GTA IV's water surface is hundreds of
+       // tiny patches) become one indexed draw over their concatenated vertices.
+       up_run.clear();
+-      if (REXCVAR_GET(gta4_native_merge_up_draws) && &command == &queued_command &&
++      if (!spatial_source && REXCVAR_GET(gta4_native_merge_up_draws) && &command == &queued_command &&
+           !diagnostic_frame && !legacy_diagnostics && !command.fire_trace && !command.bulb_trace &&
+           !command.phone_trace && command.pipeline_state && command.shader_state &&
+           command.pipeline_state->vertex_shader_resource &&
+@@ -36358,7 +36467,7 @@
+       // the joined range: record them as one.
+       size_t merged_count = 1;
+       uint32_t merged_indices = 0;
+-      if (REXCVAR_GET(gta4_native_merge_indexed_draws) && &command == &queued_command &&
++      if (!spatial_source && REXCVAR_GET(gta4_native_merge_indexed_draws) && &command == &queued_command &&
+           !diagnostic_frame && !legacy_diagnostics && !command.fire_trace && !command.bulb_trace &&
+           !command.phone_trace && !command.tv_trace && !command.temporal_scene_binding &&
+           !command.temporal_instance && command.pipeline_state && command.shader_state &&
+@@ -36520,6 +36629,21 @@
+     if (water_query_index != UINT32_MAX) {
+       dfn.vkCmdEndQuery(command_buffer, water_query_pool_, water_query_index);
+     }
++    if (spatial_source && is_draw && command_index >= spatial_hud_first &&
++        command_index < final_present_resolve_index &&
++        command.pipeline_state->render_targets[0].handle == final_present_source_handle &&
++        (command.fixed_function_state.color_write_mask & 0xFu)) {
++      constexpr size_t kMaxHudPayload = 1024 * 1024;
++      if (target.color_surfaces[0] != spatial_source || !command_recorded ||
++          target.color_attachment_mask != 1 || target.depth_stencil_attachment_active ||
++          spatial_hud_commands.size() >= spatial_hud_plan.draws ||
++          command.payload.size() > kMaxHudPayload - spatial_hud_upload_bytes) {
++        spatial_source = nullptr;
++      } else {
++        spatial_hud_upload_bytes += command.payload.size();
++        spatial_hud_commands.push_back(command);
++      }
++    }
+     if (command_recorded && is_draw && temporal_frame_prepared_ &&
+         (command.temporal_scene_binding || (temporal_display_ready_ &&
+          target.color_surfaces[0] == temporal_composite_source_))) {
+@@ -37172,8 +37296,25 @@
+     } else {
+       temporal_generated_frame_.has_generated_frame = false;
+     }
++    NativeTextureImage spatial_texture;
++    temporal::Image* spatial_image = nullptr;
++    if (!temporal_present && spatial_source && spatial_hud_final_resolve) {
++      const auto entry = native_texture_images_.find(present_source->generation);
++      if (entry != native_texture_images_.end() && entry->second &&
++          entry->second->width == spatial_source->width)
++        spatial_image = FinishSpatialHud(command_buffer, *spatial_slot, *entry->second);
++      if (spatial_image) {
++        temporal_texture(*spatial_image, spatial_texture);
++        static std::atomic<bool> logged{false};
++        if (!logged.exchange(true, std::memory_order_relaxed))
++          REXLOG_INFO("gta4-spatial-hud: world={}x{} HUD={}x{} draws={}", spatial_source->width,
++                      spatial_source->height, spatial_image->extent.width,
++                      spatial_image->extent.height, spatial_hud_commands.size());
++      }
++    }
+     NativeTextureImage surface_present;
+-    NativeSurfaceImage* const present_surface = temporal_present ? nullptr : present_surface_override_;
++    NativeSurfaceImage* const present_surface =
++        temporal_present || spatial_image ? nullptr : present_surface_override_;
+     present_surface_override_ = nullptr;
+     if (present_surface) {
+       surface_present.source = present_source;
+@@ -37188,10 +37329,11 @@
+     }
+     AcquireNativePresenterImage(command_buffer);
+     const bool present_recorded = RecordPresent(
+-        command_buffer, presenter_image, presenter_view, width, height, present_source,
+-        temporal_present || present_surface ? nullptr : high_precision_present_source, hdr_output,
+-        hdr_headroom, present_transfer_written,
+-        temporal_present ? temporal_present : present_surface ? &surface_present : nullptr);
++        command_buffer, presenter_image, presenter_view, output_width, output_height, present_source,
++        temporal_present || present_surface || spatial_image ? nullptr : high_precision_present_source,
++        hdr_output, hdr_headroom, present_transfer_written,
++        temporal_present ? temporal_present : spatial_image ? &spatial_texture :
++        present_surface ? &surface_present : nullptr);
+     if (present_surface) {
+       present_surface->layout = surface_present.layout;
+       present_source_unorm8_ = false;
+@@ -37611,9 +37753,25 @@
+         bool(present_source), present_source ? present_source->generation : 0);
+   }
+ 
++  // Title extents keep driving allocation of the 720p world. The mailbox
++  // that actually reaches the display must be large enough not to downsample
++  // the 1080p HUD again. Preserve the game's selected aspect and the physical
++  // window bounds (including Android cutouts/system UI), not a fixed 16:9 size.
++  spatial_hud::Extent output{width, height};
++  if (REXCVAR_GET(gta4_spatial_hud_1080) && present_source &&
++      present_source->info.height + 1 == 720 && !rex::cvar::Query<bool>("vulkan_hdr") &&
++      rex::cvar::Query<std::string>("gta4_native_upscaler") == "native") {
++    const auto painted = presenter_->GetGuestOutputTransform();
++    if (painted.IsValid()) {
++      const auto hud = spatial_hud::OutputExtent(width, height, painted.output_width,
++                                                  painted.output_height);
++      if (hud.width && hud.width <= vulkan_device->properties().maxFramebufferWidth &&
++          hud.height <= vulkan_device->properties().maxFramebufferHeight) output = hud;
++    }
++  }
+   const bool refresh_result = presenter_->RefreshGuestOutput(
+-      width, height, display_width, display_height,
+-      [this, vulkan_device, width, height, submitted_frame, present_source, environmental_data,
++      output.width, output.height, display_width, display_height,
++      [this, vulkan_device, width, height, output, submitted_frame, present_source, environmental_data,
+        trace_stages, trace_sequence,
+        present](ui::Presenter::GuestOutputRefreshContext& context) -> bool {
+         auto& vulkan_context =
+@@ -37981,7 +38139,8 @@
+                                                        submitted_frame));
+         }
+         const bool frame_recorded = RecordNativeFrame(
+-            command_buffer_, width, height, vulkan_context.image(), vulkan_context.image_view(),
++            command_buffer_, width, height, output.width, output.height,
++            vulkan_context.image(), vulkan_context.image_view(),
+             submitted_frame, present_source, environmental_data, vulkan_context.hdr_output(),
+             vulkan_context.hdr_headroom(), presenter_transfer_written, presenter_written,
+             trace_stages, trace_sequence, present.diagnostic_force_content_probe != 0);
+@@ -38296,7 +38455,7 @@
+               selected.source_sequence = probe->source_sequence; selected.fixture = probe->fixture;
+               selected.native_submission = submission; selected.guest_image = probe->image;
+               selected.guest_version = vulkan_context.image_version();
+-              selected.width = width; selected.height = height;
++              selected.width = output.width; selected.height = output.height;
+               selected.normalized_region = route->region.normalized;
+               if (selected.valid()) {
+                 context.SetFramePixelProbe(selected);
+@@ -38362,6 +38521,10 @@
+   postfx_resource_pool_.Destroy(vulkan_device);
+   DestroyTemporalResources();
+   DestroyHDRPresentMirrors();
++  for (auto& slot : spatial_hud_slots_) {
++    DestroySpatialHudImage(vulkan_device, slot.draw);
++    DestroySpatialHudImage(vulkan_device, slot.resolved);
++  }
+ 
+   for (const auto& [key, native_pipeline] : native_pipelines_) {
+     (void)key;
+--- /dev/null
++++ b/glue/rexglue-sdk-main/src/graphics/gta4_native/spatial_hud_policy.h
+@@ -0,0 +1,47 @@
++#pragma once
++
++#include <cstddef>
++#include <cstdint>
++#include <limits>
++
++namespace rex::graphics::gta4_native::spatial_hud {
++inline constexpr size_t kNone = std::numeric_limits<size_t>::max();
++enum class Event { Scene, Hud, Paint, Unsupported };
++struct Plan {
++  // Recognize an actual scene composite, followed by an identified stock HUD
++  // draw. Later safe display draws are replayed in the original order.
++  void Add(size_t i, Event event) {
++    if (event == Event::Scene) {
++      scene = true;
++      first = kNone;
++      broken = false;
++      draws = 0;
++    } else if (scene && event == Event::Hud && !broken && first == kNone) {
++      first = i;
++      ++draws;
++    } else if (scene && !broken && first != kNone &&
++               (event == Event::Hud || event == Event::Paint)) {
++      ++draws;
++    } else if (scene && (event == Event::Unsupported ||
++                         (event == Event::Paint && first == kNone))) {
++      broken = true;
++    }
++  }
++  bool Ready() const { return !broken && first != kNone; }
++  bool scene = false;
++  bool broken = false;
++  size_t first = kNone;
++  uint32_t draws = 0;
++};
++
++struct Extent { uint32_t width = 0, height = 0; };
++constexpr Extent OutputExtent(uint32_t scene_width, uint32_t scene_height,
++                               uint32_t display_width, uint32_t display_height) {
++  if (!scene_width || scene_height != 720 || display_height < 1080) return {};
++  const uint64_t width = (uint64_t(scene_width) * 3 + 1) / 2;
++  // Keep the scene aspect (including supported ultrawide layouts) and do not
++  // allocate a HUD target outside the actual display extent.
++  if (width > display_width) return {};
++  return {static_cast<uint32_t>(width), 1080};
++}
++}  // namespace rex::graphics::gta4_native::spatial_hud
+--- /dev/null
++++ b/glue/rexglue-sdk-main/src/graphics/gta4_native/spatial_hud.inc
+@@ -0,0 +1,166 @@
++// Included in graphics_system.cpp in the renderer namespace.
++void Gta4NativeGraphicsSystem::DestroySpatialHudImage(
++    const ui::vulkan::VulkanDevice* device, SpatialHudImage& image) {
++  const auto& fn = device->functions();
++  if (image.image.view) fn.vkDestroyImageView(device->device(), image.image.view, nullptr);
++  if (image.image.image) fn.vkDestroyImage(device->device(), image.image.image, nullptr);
++  if (image.memory) fn.vkFreeMemory(device->device(), image.memory, nullptr);
++  image = {};
++}
++
++bool Gta4NativeGraphicsSystem::EnsureSpatialHudImage(const ui::vulkan::VulkanDevice* device,
++    SpatialHudImage& owned, VkFormat format, uint32_t width, uint32_t height) {
++  if (owned.image && owned.image.format == format && owned.image.extent.width == width &&
++      owned.image.extent.height == height) return true;
++  // Resources belong to an acquired frame slot. The slot's earlier GPU work
++  // is complete before we recycle or destroy its image.
++  DestroySpatialHudImage(device, owned);
++  constexpr VkFormatFeatureFlags required = VK_FORMAT_FEATURE_BLIT_SRC_BIT |
++      VK_FORMAT_FEATURE_BLIT_DST_BIT | VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT |
++      VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
++  if ((GetNativeFormatProperties(format).optimalTilingFeatures & required) != required)
++    return false;
++  VkImageCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
++  info.imageType = VK_IMAGE_TYPE_2D;
++  info.format = format;
++  info.extent = {width, height, 1};
++  info.mipLevels = info.arrayLayers = 1;
++  info.samples = VK_SAMPLE_COUNT_1_BIT;
++  info.tiling = VK_IMAGE_TILING_OPTIMAL;
++  info.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
++               VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
++  info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
++  if (!ui::vulkan::util::CreateDedicatedAllocationImage(device, info,
++      ui::vulkan::util::MemoryPurpose::kDeviceLocal, owned.image.image, owned.memory))
++    return false;
++  VkImageViewCreateInfo view{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
++  view.image = owned.image.image;
++  view.viewType = VK_IMAGE_VIEW_TYPE_2D;
++  view.format = format;
++  view.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
++  if (device->functions().vkCreateImageView(device->device(), &view, nullptr,
++                                         &owned.image.view) != VK_SUCCESS) {
++    DestroySpatialHudImage(device, owned);
++    return false;
++  }
++  owned.image.format = format;
++  owned.image.extent = {width, height};
++  owned.image.usage = info.usage;
++  owned.image.aspect = VK_IMAGE_ASPECT_COLOR_BIT;
++  return true;
++}
++
++bool Gta4NativeGraphicsSystem::BeginSpatialHud(VkCommandBuffer cb, NativeSurfaceImage& source,
++    uint32_t display_width, uint32_t display_height, SpatialHudImage& scratch) {
++  const auto size = spatial_hud::OutputExtent(source.width, source.height,
++                                              display_width, display_height);
++  if (!size.width || source.logical_width != source.width || source.logical_height != 720 ||
++      source.is_reflection || source.aspect != VK_IMAGE_ASPECT_COLOR_BIT ||
++      source.samples != VK_SAMPLE_COUNT_1_BIT || !source.ever_written ||
++      source.layout == VK_IMAGE_LAYOUT_UNDEFINED) return false;
++  const auto features = GetNativeFormatProperties(source.format).optimalTilingFeatures;
++  if (!(features & VK_FORMAT_FEATURE_BLIT_SRC_BIT) ||
++      !(features & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT)) return false;
++  auto* provider = static_cast<ui::vulkan::VulkanProvider*>(provider_.get());
++  const auto* device = provider->vulkan_device();
++  if (!EnsureSpatialHudImage(device, scratch, source.format, size.width, size.height)) return false;
++  // Contents are discarded each frame. In particular do not trust a tracked
++  // layout from an earlier recording that might have been abandoned.
++  scratch.image.layout = VK_IMAGE_LAYOUT_UNDEFINED;
++  temporal::VulkanScene::Barrier(device, cb, scratch.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
++  temporal::Image from{source.resource.image, source.resource.view, source.format,
++      {source.width, source.height}, source.layout, VK_IMAGE_USAGE_TRANSFER_SRC_BIT, source.aspect};
++  temporal::VulkanScene::Barrier(device, cb, from, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
++  VkImageBlit region{};
++  region.srcSubresource = region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
++  region.srcOffsets[1] = {int32_t(source.width), int32_t(source.height), 1};
++  region.dstOffsets[1] = {int32_t(size.width), int32_t(size.height), 1};
++  device->functions().vkCmdBlitImage(cb, from.image, from.layout, scratch.image.image,
++                                    scratch.image.layout, 1, &region, VK_FILTER_LINEAR);
++  temporal::VulkanScene::Barrier(device, cb, from, source.layout);
++  return true;
++}
++
++bool Gta4NativeGraphicsSystem::ReplaySpatialHud(VkCommandBuffer cb,
++    std::span<const NativeCommand> commands, const NativeSurfaceImage& source,
++    NativeFrameResources& resources, temporal::Image& image) {
++  if (commands.empty() || !image) return false;
++  auto* provider = static_cast<ui::vulkan::VulkanProvider*>(provider_.get());
++  const auto* device = provider->vulkan_device();
++  const auto& fn = device->functions();
++  temporal::VulkanScene::Barrier(device, cb, image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
++  NativeRenderingTarget target{};
++  target.color_views[0] = image.view;
++  target.color_formats[0] = image.format;
++  target.color_attachment_mask = 1;
++  target.width = image.extent.width; target.height = image.extent.height;
++  // Record* scales the original guest viewports and scissors with these
++  // distinct logical/physical sizes; HUD positions and aspect are not changed.
++  target.logical_width = source.logical_width; target.logical_height = source.logical_height;
++  VkRenderingAttachmentInfo attachment{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
++  attachment.imageView = image.view; attachment.imageLayout = image.layout;
++  attachment.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
++  attachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
++  VkRenderingInfo rendering{VK_STRUCTURE_TYPE_RENDERING_INFO};
++  rendering.renderArea.extent = {target.width, target.height}; rendering.layerCount = 1;
++  rendering.colorAttachmentCount = 1; rendering.pColorAttachments = &attachment;
++  native_draw_state_cache_.Reset();
++  fn.vkCmdBeginRendering(cb, &rendering);
++  bool complete = true;
++  for (const auto& command : commands) {
++    target.color_write_mask = command.fixed_function_state.color_write_mask & 0xFu;
++    switch (command.type) {
++      case CommandType::kDrawPrimitive:
++        complete = RecordPrimitive(cb, command, target.width, target.height, target, resources);
++        break;
++      case CommandType::kDrawPrimitiveUp:
++        complete = RecordPrimitiveUp(cb, command, target.width, target.height, target, resources);
++        break;
++      case CommandType::kDrawIndexedPrimitive:
++        complete = RecordIndexedPrimitive(cb, command, target.width, target.height, target, resources);
++        break;
++      default: complete = false; break;
++    }
++    if (!complete) break;
++  }
++  fn.vkCmdEndRendering(cb);
++  native_draw_state_cache_.Reset();
++  return complete;
++}
++
++temporal::Image* Gta4NativeGraphicsSystem::FinishSpatialHud(
++    VkCommandBuffer cb, SpatialHudSlot& slot, const NativeTextureImage& final) {
++  if (final.aspect != VK_IMAGE_ASPECT_COLOR_BIT || final.samples != VK_SAMPLE_COUNT_1_BIT ||
++      final.height != 720 || final.logical_height != final.height ||
++      final.logical_width != final.width || final.mip_levels != 1 ||
++      final.view_type != VK_IMAGE_VIEW_TYPE_2D) return nullptr;
++  const auto identity = [](VkComponentSwizzle swizzle, VkComponentSwizzle channel) {
++    return swizzle == VK_COMPONENT_SWIZZLE_IDENTITY || swizzle == channel;
++  };
++  if (!identity(final.view_components.r, VK_COMPONENT_SWIZZLE_R) ||
++      !identity(final.view_components.g, VK_COMPONENT_SWIZZLE_G) ||
++      !identity(final.view_components.b, VK_COMPONENT_SWIZZLE_B) ||
++      !identity(final.view_components.a, VK_COMPONENT_SWIZZLE_A)) return nullptr;
++  auto& src = slot.draw.image;
++  if (src.format == final.format) return &src;
++  // The ordinary SDR, full-frame resolve uses a Vulkan blit for this
++  // compatible format pair. Match its quantization after HUD blending.
++  const bool rgba8 = final.format == VK_FORMAT_R8G8B8A8_UNORM ||
++                     final.format == VK_FORMAT_B8G8R8A8_UNORM;
++  if (!rgba8 || src.format != VK_FORMAT_R16G16B16A16_SFLOAT) return nullptr;
++  auto* provider = static_cast<ui::vulkan::VulkanProvider*>(provider_.get());
++  const auto* device = provider->vulkan_device();
++  if (!EnsureSpatialHudImage(device, slot.resolved, final.format, src.extent.width,
++                             src.extent.height)) return nullptr;
++  auto& dst = slot.resolved.image;
++  dst.layout = VK_IMAGE_LAYOUT_UNDEFINED;
++  temporal::VulkanScene::Barrier(device, cb, src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
++  temporal::VulkanScene::Barrier(device, cb, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
++  VkImageBlit region{};
++  region.srcSubresource = region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
++  region.srcOffsets[1] = region.dstOffsets[1] =
++      VkOffset3D{int32_t(src.extent.width), int32_t(src.extent.height), 1};
++  device->functions().vkCmdBlitImage(cb, src.image, src.layout, dst.image, dst.layout,
++                                    1, &region, VK_FILTER_NEAREST);
++  return &dst;
++}

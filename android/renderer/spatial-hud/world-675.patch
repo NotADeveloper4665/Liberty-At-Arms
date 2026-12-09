@@ -1,0 +1,143 @@
+--- a/glue/rexglue-sdk-main/src/graphics/gta4_native/spatial_hud_policy.h
++++ b/glue/rexglue-sdk-main/src/graphics/gta4_native/spatial_hud_policy.h
+@@ -6,6 +6,20 @@
+ 
+ namespace rex::graphics::gta4_native::spatial_hud {
+ inline constexpr size_t kNone = std::numeric_limits<size_t>::max();
++inline constexpr uint32_t kWorldHeight = 675;
++inline constexpr uint32_t kLegacyWorldHeight = 720;
++inline constexpr uint32_t kHudHeight = 1080;
++
++constexpr bool SupportsWorldHeight(uint32_t height) {
++  return height == kWorldHeight || height == kLegacyWorldHeight;
++}
++
++// Treat the stock default and existing Stable 30's 720p cap as the intended
++// baseline. A deliberate other height remains under the player's control.
++constexpr uint32_t SelectWorldCap(uint32_t configured, bool use_target) {
++  return use_target && (!configured || configured == kLegacyWorldHeight)
++      ? kWorldHeight : configured;
++}
+ enum class Event { Scene, Hud, Paint, Unsupported };
+ struct Plan {
+   // Recognize an actual scene composite, followed by an identified stock HUD
+@@ -37,11 +51,12 @@
+ struct Extent { uint32_t width = 0, height = 0; };
+ constexpr Extent OutputExtent(uint32_t scene_width, uint32_t scene_height,
+                                uint32_t display_width, uint32_t display_height) {
+-  if (!scene_width || scene_height != 720 || display_height < 1080) return {};
+-  const uint64_t width = (uint64_t(scene_width) * 3 + 1) / 2;
++  if (!scene_width || !SupportsWorldHeight(scene_height) || display_height < kHudHeight) return {};
++  const uint64_t width =
++      (uint64_t(scene_width) * kHudHeight + scene_height / 2) / scene_height;
+   // Keep the scene aspect (including supported ultrawide layouts) and do not
+   // allocate a HUD target outside the actual display extent.
+   if (width > display_width) return {};
+-  return {static_cast<uint32_t>(width), 1080};
++  return {static_cast<uint32_t>(width), kHudHeight};
+ }
+ }  // namespace rex::graphics::gta4_native::spatial_hud
+--- a/glue/rexglue-sdk-main/src/graphics/gta4_native/spatial_hud.inc
++++ b/glue/rexglue-sdk-main/src/graphics/gta4_native/spatial_hud.inc
+@@ -54,7 +54,7 @@
+     uint32_t display_width, uint32_t display_height, SpatialHudImage& scratch) {
+   const auto size = spatial_hud::OutputExtent(source.width, source.height,
+                                               display_width, display_height);
+-  if (!size.width || source.logical_width != source.width || source.logical_height != 720 ||
++  if (!size.width || source.logical_width != source.width || source.logical_height != source.height ||
+       source.is_reflection || source.aspect != VK_IMAGE_ASPECT_COLOR_BIT ||
+       source.samples != VK_SAMPLE_COUNT_1_BIT || !source.ever_written ||
+       source.layout == VK_IMAGE_LAYOUT_UNDEFINED) return false;
+@@ -131,7 +131,7 @@
+ temporal::Image* Gta4NativeGraphicsSystem::FinishSpatialHud(
+     VkCommandBuffer cb, SpatialHudSlot& slot, const NativeTextureImage& final) {
+   if (final.aspect != VK_IMAGE_ASPECT_COLOR_BIT || final.samples != VK_SAMPLE_COUNT_1_BIT ||
+-      final.height != 720 || final.logical_height != final.height ||
++      !spatial_hud::SupportsWorldHeight(final.height) || final.logical_height != final.height ||
+       final.logical_width != final.width || final.mip_levels != 1 ||
+       final.view_type != VK_IMAGE_VIEW_TYPE_2D) return nullptr;
+   const auto identity = [](VkComponentSwizzle swizzle, VkComponentSwizzle channel) {
+--- a/glue/rexglue-sdk-main/src/graphics/gta4_native/graphics_system.cpp
++++ b/glue/rexglue-sdk-main/src/graphics/gta4_native/graphics_system.cpp
+@@ -175,7 +175,7 @@
+ constexpr bool kDefaultSpatialHud1080 = false;
+ #endif
+ REXCVAR_DEFINE_BOOL(gta4_spatial_hud_1080, kDefaultSpatialHud1080, "GTA IV/Graphics/Native Renderer",
+-                    "Replay the stock HUD at 1080p over a 720p scene when safe");
++                    "Replay the stock HUD at 1080p over a 675p or 720p scene when safe");
+ 
+ REXCVAR_DEFINE_STRING(gta4_depth_handoff_transport, "buffer", "GTA IV/Graphics/Native Renderer",
+                       "Forward-depth handoff transport: proven buffer stencil preservation, or "
+@@ -30271,8 +30271,8 @@
+       (REXCVAR_GET(gta4_trace_cloud_frames) != 0 || REXCVAR_GET(gta4_trace_water_frames) != 0 ||
+        REXCVAR_GET(gta4_trace_water_hud_frames) != 0);
+   const bool spatial_hud_requested = REXCVAR_GET(gta4_spatial_hud_1080) && !hdr_output &&
+-      !temporal_frame_prepared_ && output_height == 1080 && present_source &&
+-      present_source->info.height + 1 == 720 &&
++      !temporal_frame_prepared_ && output_height == spatial_hud::kHudHeight && present_source &&
++      spatial_hud::SupportsWorldHeight(present_source->info.height + 1) &&
+       rex::cvar::Query<std::string>("gta4_native_upscaler") == "native";
+   ResolveCommand spatial_hud_resolve{};
+   if ((diagnostic_frame || render_capture_armed || spatial_hud_requested) && present_source) {
+@@ -32741,7 +32741,7 @@
+       }
+       if (tv_probe_selected) RecordTvResolve(command_buffer,command,4);
+       bool high_precision_written = false;
+-      // At the final resolve the ordinary 720p image is still intact. Replay
++      // At the final resolve the ordinary guest-sized image is still intact. Replay
+       // a proven HUD tail in one render pass to avoid flushing Mali's tiles
+       // after every button, icon, or text draw.
+       if (command_index == final_present_resolve_index && spatial_source &&
+@@ -37753,13 +37753,14 @@
+         bool(present_source), present_source ? present_source->generation : 0);
+   }
+ 
+-  // Title extents keep driving allocation of the 720p world. The mailbox
++  // Title extents keep driving allocation of the lower-resolution world. The mailbox
+   // that actually reaches the display must be large enough not to downsample
+   // the 1080p HUD again. Preserve the game's selected aspect and the physical
+   // window bounds (including Android cutouts/system UI), not a fixed 16:9 size.
+   spatial_hud::Extent output{width, height};
+   if (REXCVAR_GET(gta4_spatial_hud_1080) && present_source &&
+-      present_source->info.height + 1 == 720 && !rex::cvar::Query<bool>("vulkan_hdr") &&
++      spatial_hud::SupportsWorldHeight(present_source->info.height + 1) &&
++      !rex::cvar::Query<bool>("vulkan_hdr") &&
+       rex::cvar::Query<std::string>("gta4_native_upscaler") == "native") {
+     const auto painted = presenter_->GetGuestOutputTransform();
+     if (painted.IsValid()) {
+--- a/glue/rexglue-sdk-main/gta4-recomp/src/gta4_native_hooks.cpp
++++ b/glue/rexglue-sdk-main/gta4-recomp/src/gta4_native_hooks.cpp
+@@ -50,6 +50,7 @@
+ #include "gta4_gpu_pass_context.h"
+ #include "gta4_aspect_hooks.h"
+ #include "gta4_aspect_resolution.h"
++#include "../../src/graphics/gta4_native/spatial_hud_policy.h"
+ #include "gta4_help_trace.h"
+ #include "gta4_font_selection_trace.h"
+ #include "gta4_draw_distance_policy.h"
+@@ -69,6 +70,10 @@
+ REXCVAR_DECLARE(std::string, gta4_reflection_aa);
+ REXCVAR_DECLARE(std::string, gta4_reflection_capture_distance);
+ REXCVAR_DECLARE(std::string, gta4_native_upscaler);
++#if REX_PLATFORM_ANDROID
++REXCVAR_DEFINE_BOOL(gta4_world_675p, true, "GTA IV/Graphics/Upscaling",
++                    "Target 675p for native rendering with default or 720p settings");
++#endif
+ REXCVAR_DECLARE(std::string, gta4_fsr1_quality);
+ REXCVAR_DEFINE_UINT32(gta4_output_height_cap, 0, "GTA IV/Graphics/Upscaling",
+                       "Cap the game's output height (e.g. 720); the presenter scales that image "
+@@ -2850,8 +2855,12 @@
+       REXCVAR_GET(gta4_aspect_ratio), drawable);
+   result.display_width = result.width = selected.width;
+   result.display_height = result.height = selected.height;
+-  if (const uint32_t cap = REXCVAR_GET(gta4_output_height_cap);
+-      cap >= 360 && result.display_height > cap) {
++  uint32_t cap = REXCVAR_GET(gta4_output_height_cap);
++#if REX_PLATFORM_ANDROID
++  cap = rex::graphics::gta4_native::spatial_hud::SelectWorldCap(
++      cap, REXCVAR_GET(gta4_world_675p) && REXCVAR_GET(gta4_native_upscaler) == "native");
++#endif
++  if (cap >= 360 && result.display_height > cap) {
+     // Same shape, fewer output pixels: FSR upscales to this size and the
+     // presenter stretches the result to the display.
+     result.display_width = result.width =

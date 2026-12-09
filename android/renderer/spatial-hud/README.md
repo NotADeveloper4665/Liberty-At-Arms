@@ -1,0 +1,11 @@
+# 675-line world with a 1080-line GTA IV HUD
+
+This Android build caps the native 3D world at 675 lines when using the stock height setting or the previous 720p cap. Other explicit resolutions are kept. The final HUD surface follows the selected aspect and physical output bounds rather than imposing a 16:9 target. It redraws the original GTA elements, not the port's touch overlay. Existing world width alignment remains in use, so the HUD width can differ by a couple of pixels from full panel width.
+
+The Vulkan renderer identifies a known scene composite and stock HUD draw on the final render target. It saves the already-materialized scene, upscales it, and batches compatible late draws into one 1080-line pass. The original lower-resolution composition remains available as a fallback if the draw order, target format, display geometry or replay is unsupported. This is fixed scaling, not dynamic resolution. It is independent of HDR and temporal upscalers and is currently used with the Native upscaler in SDR.
+
+## Rebuild and compare
+
+From the pinned upstream checkout root, apply `spatial-hud-1080.patch`, then `world-675.patch`. These layer on top of the current Android port patches. Both patches are source-only. With the patched SDK tree, compile the host test using `g++ -std=c++20 -Wall -Wextra -Werror -I glue/rexglue-sdk-main/src/graphics/gta4_native test-spatial-hud.cpp`. The test checks bounds and fallbacks, including 16:9, a 2424 × 1080 Pixel landscape panel, ultrawide, and 4:3. It does not execute Vulkan or commercial game code.
+
+On Android enable the native renderer and keep the 720p or default launcher height preset; the title then uses the 675 target. `--gta4_world_675p=false` restores the previous world cap; `--gta4_spatial_hud_1080=false` restores the original HUD path. On-device log `gta4-spatial-hud: world=… HUD=… draws=…` confirms the separate HUD path was selected. A Pixel run still needs to verify normal gameplay, minimap and text clarity, and the frame-time cost.
