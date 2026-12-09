@@ -1,0 +1,8 @@
+[main]
+file_path = "fixture.elf"
+out_directory_path = "generated"
+functions = [
+    { address = 0x1000, size = 0x44 },
+    { address = 0x1044, size = 0x08 },
+    { address = 0x104c, size = 0x0c },
+]

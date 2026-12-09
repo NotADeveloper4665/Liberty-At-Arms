@@ -1,6 +1,6 @@
 # Liberty-At-Arms
 
-An unofficial attempt to port the **Xbox 360 version of Grand Theft Auto IV** to **Android ARM64**, using reverse engineering and ahead-of-time PowerPC-to-C++ recompilation. This is not a recovery of Rockstar’s original source code. Linux x86_64 and ARM64 are development and debugging hosts. The existing baseline builds host-side shims, a synthetic runtime test, and an optional SDL3/Vulkan probe. It does **not** run GTA IV yet.
+An unofficial attempt to port the **Xbox 360 version of Grand Theft Auto IV** to **Android ARM64**, using reverse engineering and ahead-of-time PowerPC-to-C++ recompilation. This is not a recovery of Rockstar’s original source code. Linux x86_64 and ARM64 are development and debugging hosts. The existing baseline builds host-side shims, a synthetic runtime test, an optional SDL3/Vulkan probe, and an asset-free [translated PowerPC smoke test](docs/gta4/ppc-smoke.md). It does **not** run GTA IV yet.
 
 [GTA IV Beta 0.2](docs/android-reference.md) is the product reference for Android. *Red Dead Redemption*’s mobile release is the **quality benchmark** for setup, controls, stability, and performance, not a game target.
 
@@ -14,7 +14,7 @@ This is an independent project, not endorsed by Rockstar Games, Take-Two, or Mic
  LOCAL ONLY                                      HOST RUNTIME
  matching XEX -> XenonAnalyse / XenonRecomp -> generated PPC C++
                                                    |
-                                             PPC ABI adapter (planned)
+                                             PPC ABI adapter (fixture only)
                                                    |
                                   guest memory, handles, kernel/XAM imports
                                                    |
@@ -26,7 +26,7 @@ This is an independent project, not endorsed by Rockstar Games, Take-Two, or Mic
 - [XenonRecomp](https://github.com/hedge-dev/XenonRecomp) and XenonAnalyse perform host-side translation and analysis. They do not supply the game runtime. Pin a commit before collecting revision-specific maps.
 - [XenosRecomp](https://github.com/hedge-dev/XenosRecomp) translates supported shaders to HLSL. Compile HLSL to SPIR-V separately with [DXC](https://github.com/microsoft/DirectXShaderCompiler) and validate it with [SPIRV-Tools](https://github.com/KhronosGroup/SPIRV-Tools). It neither implements Xenos command processing nor guarantees all title shaders translate.
 - [ReXGlue SDK](https://github.com/rexglue/rexglue-sdk) has its own toolchain/runtime contracts. Compare using its native codegen against a pinned XenonRecomp-to-runtime adapter before choosing. Do not link XenonRecomp output against ReXGlue as though the PPC contexts and imports already match.
-- Kernel/XAM functions in Phase 1 are host-facing helpers, **not Xbox import signatures**. The host mmap supplies virtual bytes, not guest physical addresses or DMA. The host thread is joinable, not a guest kernel object. The user is a synthetic local identity, not an Xbox account. The content broker opens relative regular files from a trusted root; it is not a sandbox against an attacker who can mutate or mount that root.
+- Most kernel/XAM functions in Phase 1 are host-facing helpers, **not Xbox import signatures**. A synthetic ABI test binds only one real kernel operation, byte comparison. The host mmap supplies virtual bytes, not guest physical addresses or DMA. The host thread is joinable, not a guest kernel object. The user is a synthetic local identity, not an Xbox account. The content broker opens relative regular files from a trusted root; it is not a sandbox against an attacker who can mutate or mount that root.
 
 ## Linux
 
