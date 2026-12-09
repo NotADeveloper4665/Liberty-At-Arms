@@ -1,5 +1,7 @@
 # Mobile port reference: presentation, thermal hints, and scaling
 
+**Follow-up:** the [native code and asset review](rdr-mobile-native-review.md) supersedes the initial string scan. It verifies Swappy call sites, ASTC format mappings, GPU-time-driven scaling code and cache paths, and compares them with the actual GTA:IV renderer. Keep Swappy off on the Pixel baseline.
+
 This is an independent engineering comparison. The RDR observations are from read-only metadata inspection of the Android ARM64 1.58.63226194 sample supplied for local research. Its APK was signed by a third-party distributor; the exact official build is not authenticated. A string or symbol is evidence that a name is present, not evidence of which code runs, which device enables it, or how Rockstar configured it. No proprietary binaries, decompiled code, assets, or original configuration data are part of this repository.
 
 | Area | RDR sample evidence | Current GTA:IV comparison | What to do |
