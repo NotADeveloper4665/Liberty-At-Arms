@@ -1,0 +1,46 @@
+# Copy into local/recomp/rdr1.toml. Do not invoke the recompiler
+# with this unresolved template. Relative paths are based on the local TOML.
+# Record the exact source and effective XEX hashes, media ID, and title update.
+# XenonRecomp has no base_address setting: verify PPC_IMAGE_BASE/SIZE and
+# PPC_CODE_BASE/SIZE in generated/ppc_config.h against the actual image.
+# All manual addresses below are absolute guest VAs, not RVAs or file offsets.
+
+[main]
+file_path = "default.xex"
+out_directory_path = "generated"
+switch_table_file_path = "jump_tables.toml"
+
+# Optional: only after verifying a matching extracted XEXP and analyzing the
+# effective patched image. Keep each revision and its outputs separate.
+# patch_file_path = "default.xexp"
+# patched_file_path = "default_patched.xex"
+
+skip_lr = false
+skip_msr = false
+ctr_as_local = false
+xer_as_local = false
+reserved_as_local = false
+cr_as_local = false
+non_argument_as_local = false
+non_volatile_as_local = false
+
+# The separate jump_tables.toml uses [[switch]] entries:
+# base = first instruction VA of the matched dispatch, not its table-data VA
+# r = selector GPR number
+# labels = ordered list of executable target VAs within the dispatch function
+
+# Zero means unresolved; replace with verified addresses or document why a
+# helper does not exist at this revision. Verify fall-through and termination.
+restgprlr_14_address = 0
+savegprlr_14_address = 0
+restfpr_14_address = 0
+savefpr_14_address = 0
+restvmx_14_address = 0
+savevmx_14_address = 0
+restvmx_64_address = 0
+savevmx_64_address = 0
+
+# Overrides are inline tables with integer address (guest VA) and size (bytes).
+functions = []
+# Skip rules match the 32-bit word (data), not a guest VA. Leave empty until proven.
+invalid_instructions = []
