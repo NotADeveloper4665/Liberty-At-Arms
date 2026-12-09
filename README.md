@@ -1,10 +1,12 @@
 # Liberty-At-Arms
 
-An asset-free, open-source C++20 compatibility-layer project targeting the Xbox 360 edition of *Red Dead Redemption*. The first target is Android ARM64; Linux x86_64 and ARM64 provide faster debugging. Phase 1 builds host-side shims, a synthetic runtime test, and an optional SDL3/Vulkan instance-and-surface probe. It does **not** run the game yet.
+An unofficial attempt to port the **Xbox 360 version of Grand Theft Auto IV** to **Android ARM64**, using reverse engineering and ahead-of-time PowerPC-to-C++ recompilation. This is not a recovery of Rockstar’s original source code. Linux x86_64 and ARM64 are development and debugging hosts. The existing baseline builds host-side shims, a synthetic runtime test, and an optional SDL3/Vulkan probe. It does **not** run GTA IV yet.
+
+[GTA IV Beta 0.2](docs/android-reference.md) is the product reference for Android. *Red Dead Redemption*’s mobile release is the **quality benchmark** for setup, controls, stability, and performance, not a game target.
 
 ## Bring your own files
 
-This is an independent project, not endorsed by Rockstar Games, Take-Two, or Microsoft. Supply your own lawfully obtained and dumped game and any matching title update, where permitted. This project contains and distributes no game assets, ISO, XEX/XEXP, extracted RPF, original shaders, or generated title-derived C++/SPIR-V. Do not post them in commits, release artifacts, Actions uploads, logs, or issues. Keep input/output under ignored `local/`, preferably with original dumps outside the checkout. `.gitignore` is a guardrail, not a publication filter; review `git diff --cached` before pushing. The MIT license covers this original starter, not the game, generated title output, or third-party projects.
+This is an independent project, not endorsed by Rockstar Games, Take-Two, or Microsoft. Supply your own lawfully obtained and dumped Xbox 360 GTA IV game files and any matching title update, where permitted. This project contains and distributes no game assets, ISO, XEX/XEXP, extracted RPF, original shaders, or generated title-derived C++/SPIR-V. Do not post them in commits, release artifacts, Actions uploads, logs, or issues. Keep input/output under ignored `local/`, preferably with original dumps outside the checkout. `.gitignore` is a guardrail, not a publication filter; review `git diff --cached` before pushing. The MIT license covers this original starter, not the game, generated title output, or third-party projects.
 
 ## Architecture
 
@@ -61,23 +63,33 @@ cmake --build build/android-arm64
 
 Replace the sample NDK path before running. For Android packaging check both ELF segment alignment and APK alignment with the [16 KB page-size guide](https://developer.android.com/guide/practices/page-sizes). A successful build is not a driver or device test.
 
-## First local mapping pass
+## First GTA IV mapping pass
+
+See [GTA IV revision and boot gates](docs/gta4/bring-up.md). The XenonRecomp file below is a starter for that tool only, not a ReXGlue manifest or a working title map.
 
 ```bash
-mkdir -p local/recomp/generated
-cp -n tools/recomp_configs/rdr1_xex_template.toml local/recomp/rdr1.toml
-# Place your own effective XEX at local/recomp/default.xex first.
-sha256sum local/recomp/default.xex
-XenonAnalyse local/recomp/default.xex local/recomp/jump_tables.toml
+mkdir -p local/gta4/recomp/generated
+cp -n tools/recomp_configs/gta4_xex_template.toml local/gta4/recomp/gta4.toml
+# Place your own effective XEX at local/gta4/recomp/default.xex first.
+sha256sum local/gta4/recomp/default.xex
+XenonAnalyse local/gta4/recomp/default.xex local/gta4/recomp/jump_tables.toml
 # Validate switches and resolve helper addresses in the private config before generation.
-XenonRecomp local/recomp/rdr1.toml /absolute/path/to/XenonRecomp/XenonUtils/ppc_context.h
+XenonRecomp local/gta4/recomp/gta4.toml /absolute/path/to/XenonRecomp/XenonUtils/ppc_context.h
 ```
 
 Use absolute guest VAs, never file offsets. Check the generated image and executable ranges against the exact effective image. Validate jump targets and order against the dispatch and confirm save/restore routines, fall-through labels, and return paths. Start with one exact revision; do not reuse maps across updates without revalidating. Inspect unresolved-branch diagnostics instead of treating exit zero as translation success.
+
+## Source layout
+
+- `src/title/gta4/`: GTA IV-specific boot and hook boundary; hardware and console services stay generic.
+- `src/{kernel,xam,gpu,audio,input}/`: shared Xbox/host seams.
+- `tools/recomp_configs/gta4_xex_template.toml`: unresolved, revision-neutral GTA IV starter.
+- `docs/gta4/` and `android/`: title validation and Android packaging plans.
+- `local/gta4/`: ignored local inputs, generated outputs, and traces.
 
 ## Milestones
 
 1. **Host foundation:** build/test the asset-free runtime; validate the SDL/Vulkan probe separately on Linux, Mali and Adreno.
 2. **Guest execution:** synthetic PPC ABI tests for big-endian memory, register/stack rules, handles, guest VA-to-host translation and import return values. Prove Linux ARM64 and Android ARM64 before title startup.
 3. **Rendering:** synthetic Xenos-style traces first. Keep a conservative Vulkan 1.1 renderer baseline; query format capabilities and optional features, use descriptors with correct lifetimes and all shader-used bindings valid, and make layout transitions and dependencies explicit. Validate SPIR-V and enable Vulkan validation layers in development. Start eDRAM with explicit backing storage and tested tile addressing, resolves, and ordered copies; do not assume desktop ROV/interlock, transient attachments, or tile-local behavior on Mali. Compare offscreen image hashes on Mali-G715, Adreno and desktop; record device/driver-specific deviations before enabling fast paths.
-4. **Title bring-up:** run local-only boot diagnostics on one known revision, implement imports from observed evidence, then add input/audio, renderer correctness, and Android lifecycle tests. Publish source and synthetic tests only.
+4. **GTA IV bring-up:** run local-only boot diagnostics on one known Xbox 360 base-game revision and matching update. Prove a boot, first correct frame, and playable controls/audio before expanding compatibility. Android acceptance also covers permission-scoped setup, save persistence, pause/resume, and a measured sustained frame-time and thermal baseline on stock Mali and Adreno. Publish source and synthetic tests only.

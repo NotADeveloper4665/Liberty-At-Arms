@@ -1,4 +1,5 @@
-# Copy into local/recomp/rdr1.toml. Do not invoke the recompiler
+# Xbox 360 Grand Theft Auto IV only. No revision has been verified.
+# Copy into local/gta4/recomp/gta4.toml. Do not invoke the recompiler
 # with this unresolved template. Relative paths are based on the local TOML.
 # Record the exact source and effective XEX hashes, media ID, and title update.
 # XenonRecomp has no base_address setting: verify PPC_IMAGE_BASE/SIZE and

@@ -1,0 +1,10 @@
+# Xbox 360 GTA IV: first revision and boot gates
+
+**Product:** GTA IV base game on stock Android ARM64. Linux builds are for development. Do not claim compatibility with Episodes from Liberty City, PAL, another title update, or the PC edition from a single successful boot.
+
+1. **Prove the toolchain without game files.** Run a synthetic translated PowerPC program on Linux, then build and launch it on Android via the matched codegen/runtime pair. Assert big-endian load/store, an indirect function call, and one kernel import. Record the selected tool commits.
+2. **Select one local revision.** The [reference Android port](https://github.com/vaduur/LibertyRecompAndroid#game-files-required) documents Xbox 360 NTSC-U base game + matching TU8. Start with that as a candidate, not a supported or verified revision. Before enabling generation, check title ID, media ID, update version, and SHA-256 of the original XEX, update payload, and effective XEX. Never use the GTA IV PC executable or mix TU/media IDs. Organize input, effective image, and outputs under ignored `local/gta4/`, with separate workspaces for different revisions.
+3. **Boot on Linux.** Validate guest image layout and indirect targets before starting. Map user-owned content read-only; separate writable saves and cache. Report the first unresolved import, indirect branch, or service failure with its context instead of returning pretend success.
+4. **Draw and run on Android.** Validate GPU queue synchronization and eDRAM resolve on a synthetic scene; compare against desktop output. Then require GTA IV’s first rendered frame, correct controller and touch behavior, audio under load, save/reload, surface recreation, and measured sustained play on real devices. Treat stock Mali and Adreno as separate validation targets.
+
+The [XenonRecomp template](../../tools/recomp_configs/gta4_xex_template.toml) deliberately has no revision-specific addresses. A ReXGlue evaluation must use its own matching manifest and generated ABI. No copyrighted assets or title-derived binaries, shader caches, traces, or generated game code belong in the public repository, its Actions, or releases.
