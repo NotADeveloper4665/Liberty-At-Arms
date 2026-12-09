@@ -1,0 +1,99 @@
+--- a/os/android/native/CMakeLists.txt
++++ b/os/android/native/CMakeLists.txt
+@@ -12,6 +12,7 @@
+ add_subdirectory(vendor/libadrenotools)
+ 
+ add_library(vulkan SHARED driver_proxy.cpp)
++set_target_properties(vulkan PROPERTIES OUTPUT_NAME liberty_custom_vulkan)
+ target_compile_definitions(vulkan PRIVATE VK_NO_PROTOTYPES)
+ target_compile_options(vulkan PRIVATE -Wall -Wextra -Werror -fvisibility=hidden)
+ target_link_libraries(vulkan PRIVATE adrenotools log dl)
+--- a/os/android/native/exports.map
++++ b/os/android/native/exports.map
+@@ -1,8 +1,7 @@
+ {
+   global:
+     JNI_OnLoad;
+-    Java_com_libertyrecomp_DriverBridge_nativeInit;
+-    Java_com_libertyrecomp_DriverBridge_nativeStatus;
++    Java_com_libertyrecomp_DriverBridge_nativeCustomInit;
+     vkGetInstanceProcAddr;
+     vkGetDeviceProcAddr;
+     vkCreateInstance;
+--- a/os/android/native/driver_proxy.cpp
++++ b/os/android/native/driver_proxy.cpp
+@@ -386,7 +386,7 @@
+ 
+ EXPORT jint JNICALL JNI_OnLoad(JavaVM*, void*) { return JNI_VERSION_1_6; }
+ 
+-EXPORT jstring JNICALL Java_com_libertyrecomp_DriverBridge_nativeInit(
++EXPORT jstring JNICALL Java_com_libertyrecomp_DriverBridge_nativeCustomInit(
+     JNIEnv* env, jclass, jstring native_dir_value, jstring driver_dir_value,
+     jstring filename_value, jboolean custom_value, jboolean fallback_value) {
+   std::lock_guard<std::mutex> lock(g_init_mutex);
+@@ -411,10 +411,8 @@
+   if (native_dir.empty()) {
+     error = "Native library directory is missing or not an absolute directory";
+   } else {
+-    // Test the exact bare-name lookup that the unchanged engine will make.
+-    // Absolute preloading is insufficient if another libvulkan was inserted
+-    // earlier in this same application namespace. Do not guess in that case.
+-    void* selected = dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL | RTLD_NOLOAD);
++    // Verify the named app-local loader selected by the Vulkan runtime.
++    void* selected = dlopen("libliberty_custom_vulkan.so", RTLD_NOW | RTLD_LOCAL | RTLD_NOLOAD);
+     const auto selected_get = selected ? reinterpret_cast<PFN_vkGetInstanceProcAddr>(
+         dlsym(selected, "vkGetInstanceProcAddr")) : nullptr;
+     if (selected_get != &vkGetInstanceProcAddr) {
+@@ -499,7 +497,7 @@
+   if (!error.empty()) {
+     g_status = Failure(error);
+   } else {
+-    g_status = "{\"ok\":true,\"mode\":" + Quote(g_custom ? "turnip" : "system") +
++    g_status = "{\"ok\":true,\"mode\":" + Quote(g_custom ? "custom" : "system") +
+         ",\"error\":\"\",\"fallback_from\":" + Quote(fallback_from) +
+         ",\"loader_path\":" + Quote(LoaderPath()) +
+         ",\"devices\":" + devices + "}";
+@@ -532,7 +530,7 @@
+   const uint32_t count = g_game_instances.fetch_add(1, std::memory_order_relaxed) + 1;
+   if (count <= 8) __android_log_print(ANDROID_LOG_INFO, kTag,
+       "Game Vulkan instance %u verified: mode=%s loader=%s devices=%s", count,
+-      g_custom ? "turnip" : "system", LoaderPath().c_str(), devices.c_str());
++      g_custom ? "custom" : "system", LoaderPath().c_str(), devices.c_str());
+   return VK_SUCCESS;
+ }
+ 
+--- a/glue/rexglue-sdk-main/src/ui/vulkan/vulkan_instance.cpp
++++ b/glue/rexglue-sdk-main/src/ui/vulkan/vulkan_instance.cpp
+@@ -85,9 +85,17 @@
+     return nullptr;
+   }
+ #else
+-  loader_loaded = vulkan_instance->loader_.Load(platform::lib_names::kVulkanLoader);
++  const char* loader_name = platform::lib_names::kVulkanLoader;
++#if REX_PLATFORM_ANDROID
++  // DriverBridge sets this only after verifying an explicitly selected ZIP.
++  const char* custom_loader = std::getenv("REX_ANDROID_CUSTOM_VULKAN");
++  if (custom_loader && std::string_view(custom_loader) == "1") {
++    loader_name = "libliberty_custom_vulkan.so";
++  }
++#endif
++  loader_loaded = vulkan_instance->loader_.Load(loader_name);
+   if (!loader_loaded) {
+-    REXLOG_ERROR("Failed to load {}", platform::lib_names::kVulkanLoader);
++    REXLOG_ERROR("Failed to load {}", loader_name);
+     return nullptr;
+   }
+ #endif
+--- a/glue/rexglue-sdk-main/src/ui/vulkan/vulkan_presenter.cpp
++++ b/glue/rexglue-sdk-main/src/ui/vulkan/vulkan_presenter.cpp
+@@ -873,7 +873,9 @@
+   // Prefer the extension-backed AGDK path when the normal loader and a FIFO
+   // window swapchain are available. Never combine the two timing owners.
+   const char* swappy_option = std::getenv("REX_ANDROID_SWAPPY_30");
+-  if (swappy_option && swappy_option[0] == '1' && swappy_option[1] == '\0' &&
++  const char* custom_loader = std::getenv("REX_ANDROID_CUSTOM_VULKAN");
++  if ((!custom_loader || custom_loader[0] != '1') &&
++      swappy_option && swappy_option[0] == '1' && swappy_option[1] == '\0' &&
+       display_timing_available_ && paint_context_.swapchain_is_fifo &&
+       paint_context_.present_queue_family == vulkan_device_->queue_family_graphics_compute() &&
+       new_surface.GetType() == Surface::kTypeIndex_AndroidNativeWindow) {

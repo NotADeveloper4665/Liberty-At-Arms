@@ -1,8 +1,8 @@
 # System Vulkan and experimental Mali drivers
 
-**Status:** design and source audit. The current GTA:IV APK does not load imported drivers. Do not label the existing importer as a driver switch.
+**Status:** the previous APK ignored driver ZIPs. An experimental APK now has an opt-in custom route. Both native targets built with NDK r29, existing-library ABI checks and signing passed, and DEX hooks were verified. No custom driver has been shown presenting on the Pixel 9a yet.
 
-## What the current APK does
+## What the previous APK did
 
 The launcher inherited an importer from ZMOD that can unpack a ZIP and save a `custom:NAME` selection. The shipped `DriverBridge.initialize` ignores that selection and loads `libzmod_system_probe.so`. The probe links to Android's platform loader and reports system devices. The native game's entry is separate: ReXGlue's `VulkanInstance::Create` opens the platform Vulkan library, and `VulkanProvider::Create` uses that instance for the native GTA IV renderer. Changing the probe, displayed driver name, or Java preference alone cannot change what renders the game.
 
@@ -17,3 +17,11 @@ Pinned upstream entry points: [driver bridge](https://github.com/prollynotzjay/Z
 5. Keep recovery in the launcher. If the custom process crashes or cannot present, report that failure and make **Use system Vulkan** available before relaunch. Test real load, real fallback in a fresh game process, and an identical-scene comparison before calling the switch supported. The active driver must be visible in the launch report, rather than inferred from the ZIP picker.
 
 See the [runtime map](../../docs/gta4/android-runtime.md) for the baseline and performance evidence requirements.
+
+## Experimental build
+
+The patch under [custom-vulkan/](custom-vulkan/) names the optional ZMOD-derived loader `libliberty_custom_vulkan.so`, so it cannot replace Android's `libvulkan.so` by name. It keeps the stock system probe and loader path. The launcher saves an explicit new choice when a driver is selected or imported; old saved choices do not auto-enable the new behavior. Successful custom startup selects the optional loader for the renderer through the game process. The custom path skips Swappy to avoid handing custom-loader Vulkan objects to a second loader. Probe failures instruct the user to select **System** and relaunch in a fresh process; they do not silently claim the custom driver is active.
+
+Apply `custom-vulkan-experimental5.patch` after [the Swappy patch](swappy.md) and build both the Android runtime and the named optional loader, retaining the original hook support libraries. Run `patch-hooks.py` against the decoded Swappy Toggle baseline in `decoded/`. Build the Java helper alongside `SwappyOption.java` into the helper DEX, using declarations matching the three referenced `DriverBridge` methods for javac, not a second copy of `DriverBridge` in the APK. Keep APK resources, game code and existing driver files local. Do not include a selected ZIP in the build.
+
+For a phone test, verify **System** launches first, then reselect an imported custom ZIP, launch again, and inspect `last_launch.txt` and the **Play (Debug Log)** output for the selected device and actual driver. Confirm a rendered game frame and then switch back to **System**. Import success, candidate initialization and successful presentation are three separate results.
