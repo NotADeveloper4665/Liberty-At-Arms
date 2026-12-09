@@ -1,0 +1,12 @@
+--- a/glue/rexglue-sdk-main/src/ui/vulkan/vulkan_presenter.cpp
++++ b/glue/rexglue-sdk-main/src/ui/vulkan/vulkan_presenter.cpp
+@@ -122,7 +122,8 @@
+     const char* value = std::getenv(key);
+     return value && std::string_view(value) == "1";
+   };
+-  static const bool enabled = is_enabled("REX_ANDROID_DEBUG_DRIVER");
++  static const bool enabled = is_enabled("REX_ANDROID_DEBUG_DRIVER") ||
++                             is_enabled("REX_ANDROID_CUSTOM_VULKAN");
+   if (!enabled) return;
+   static std::atomic<bool> reported{false};
+   bool expected = false;
