@@ -1,0 +1,260 @@
+--- a/glue/rexglue-sdk-main/src/graphics/gta4_native/graphics_system.cpp
++++ b/glue/rexglue-sdk-main/src/graphics/gta4_native/graphics_system.cpp
+@@ -90,6 +90,8 @@
+ #include <smolv.h>
+ #include <spirv/unified1/spirv.hpp11>
+ #include <xxhash.h>
++
++#include "decoded_texture_cache.h"
+ 
+ #include <rex/logging.h>
+ #include <rex/platform.h>
+@@ -268,6 +270,9 @@
+                     "Read the shared constants (descriptor indices, LOD biases, booleans, alpha "
+                     "threshold) through a uniform buffer instead of device-address loads "
+                     "(applies when shaders load)");
++REXCVAR_DEFINE_BOOL(gta4_native_decoded_texture_cache, false, "GTA IV/Performance",
++                    "Experimental RAM cache for repeated CPU DXT texture decoding on Android")
++    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+ REXCVAR_DEFINE_BOOL(gta4_native_gpu_detile, true, "GTA IV/Graphics/Native Renderer",
+                     "Capture textures as raw guest bytes and untile/byte-swap them on the GPU "
+                     "(compute) instead of on the capturing title thread");
+@@ -6039,31 +6044,88 @@
+       // Converts block rows [y_begin, y_end) of one depth slice. Every block writes
+       // its own texels, so row strips can run on several cores at once.
+       std::atomic<bool> offset_failed{false};
++      const auto source_offset_for = [&](uint32_t block_x, uint32_t block_y, uint32_t block_z) {
++        const uint32_t source_x = packed_offset_x + block_x;
++      const uint32_t source_y = packed_offset_y + block_y;
++      int32_t source_offset;
++      if (info.is_tiled) {
++        source_offset = is_3d ? texture_util::GetTiledOffset3D(
++                                    int32_t(source_x), int32_t(source_y), int32_t(block_z),
++                                    guest_extent.block_pitch_h, guest_extent.block_pitch_v,
++                                    guest_bytes_per_block_log2)
++                              : texture_util::GetTiledOffset2D(
++                                    int32_t(source_x), int32_t(source_y),
++                                    guest_extent.block_pitch_h, guest_bytes_per_block_log2);
++      } else {
++        source_offset = int32_t(
++            ((block_z * guest_extent.block_pitch_v + source_y) * guest_extent.block_pitch_h +
++             source_x) *
++            guest_bytes_per_block);
++      }
++        return source_offset;
++      };
++      std::vector<uint8_t> encoded_snapshot;
++      bool cache_hit = false;
++      core::DecodedTextureCache* decoded_cache = nullptr;
++      core::DecodedTextureCache::Key decoded_key{};
++      std::chrono::steady_clock::time_point lookup_begin{}, decode_begin{};
++      uint64_t lookup_ns = 0;
++#if REX_PLATFORM_ANDROID
++      // The engine's normal resource cache is consulted first. This only
++      // helps eligible CPU snapshots that reach conversion again.
++      const uint64_t blocks = uint64_t(copy_block_width) * copy_block_height;
++      if (REXCVAR_GET(gta4_native_decoded_texture_cache) && decode_dxt &&
++          !virtual_handle && !vector_font_candidate && !stock_font_shape && !vector_font_id &&
++          !cache_gpu_produced && !cache_entry_dirty && !gpu_detile &&
++          info.dimension == xenos::DataDimension::k2DOrStacked && !info.is_stacked &&
++          subresource_count == 1 && mip_depth == 1 && blocks >= 4096 &&
++          blocks <= (512 * 1024) / guest_bytes_per_block &&
++          subresource_payload_size <= 2 * 1024 * 1024) {
++        lookup_begin = std::chrono::steady_clock::now();
++        encoded_snapshot.resize(size_t(blocks) * guest_bytes_per_block);
++        // Gather only the source blocks the decoder reads. Do not hash Xbox
++        // allocation padding or rely on a guest address as a content ID.
++        for (uint32_t y = 0; y < copy_block_height; ++y) {
++          for (uint32_t x = 0; x < copy_block_width; ++x) {
++            const int32_t off = source_offset_for(x, y, 0);
++            if (off < 0 || uint64_t(mip_address) + uint32_t(off) +
++                               guest_bytes_per_block > 0x20000000ull) {
++              return reject("source-offset");
++            }
++            std::memcpy(encoded_snapshot.data() + (size_t(y) * copy_block_width + x) *
++                            guest_bytes_per_block,
++                        layer_source + uint32_t(off), guest_bytes_per_block);
++          }
++        }
++        static core::DecodedTextureCache cache;
++        decoded_cache = &cache;
++        decoded_key = {
++            XXH3_64bits(encoded_snapshot.data(), encoded_snapshot.size()),
++            {1u, uint32_t(info.format), uint32_t(info.endianness), host_bytes_per_block,
++             uint32_t(decode_dxt1_16bit), mip_width, mip_height, copy_block_width,
++             copy_block_height, host_extent.block_pitch_h, host_extent.block_height, mip}};
++        cache_hit = decoded_cache->Copy(decoded_key, encoded_snapshot,
++                                        {destination, size_t(subresource_payload_size)});
++        decode_begin = std::chrono::steady_clock::now();
++        lookup_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
++                        decode_begin - lookup_begin).count();
++      }
++#endif
+       const auto convert_rows = [&](uint32_t block_z, uint32_t y_begin, uint32_t y_end) {
+         for (uint32_t block_y = y_begin; block_y < y_end; ++block_y) {
+           for (uint32_t block_x = 0; block_x < copy_block_width; ++block_x) {
+-            const uint32_t source_x = packed_offset_x + block_x;
+-            const uint32_t source_y = packed_offset_y + block_y;
+-            int32_t source_offset;
+-            if (info.is_tiled) {
+-              source_offset = is_3d ? texture_util::GetTiledOffset3D(
+-                                          int32_t(source_x), int32_t(source_y), int32_t(block_z),
+-                                          guest_extent.block_pitch_h, guest_extent.block_pitch_v,
+-                                          guest_bytes_per_block_log2)
+-                                    : texture_util::GetTiledOffset2D(
+-                                          int32_t(source_x), int32_t(source_y),
+-                                          guest_extent.block_pitch_h, guest_bytes_per_block_log2);
++            const uint8_t* source_block;
++            if (!encoded_snapshot.empty()) {
++              source_block = encoded_snapshot.data() +
++                  (size_t(block_y) * copy_block_width + block_x) * guest_bytes_per_block;
+             } else {
+-              source_offset = int32_t(
+-                  ((block_z * guest_extent.block_pitch_v + source_y) * guest_extent.block_pitch_h +
+-                   source_x) *
+-                  guest_bytes_per_block);
++              const int32_t source_offset = source_offset_for(block_x, block_y, block_z);
++              if (source_offset < 0) {
++                offset_failed.store(true, std::memory_order_relaxed);
++                return;
++              }
++              source_block = layer_source + uint32_t(source_offset);
+             }
+-            if (source_offset < 0) {
+-              offset_failed.store(true, std::memory_order_relaxed);
+-              return;
+-            }
+-            const uint8_t* source_block = layer_source + uint32_t(source_offset);
+             const size_t host_slice_offset = size_t(block_z) * host_extent.block_height *
+                                              host_extent.block_pitch_h * host_bytes_per_block;
+             if (convert_block_to_pixels) {
+@@ -6122,6 +6184,7 @@
+           }
+         }
+       };
++      if (!cache_hit) {
+       // Mali Edition: this runs on the title (main game) thread, which limits the
+       // frame rate. Large subresources (DXT decoding on Mali is the common case)
+       // are split into row strips across the decode pool's worker threads; the
+@@ -6146,6 +6209,23 @@
+       }
+       if (offset_failed.load(std::memory_order_relaxed)) {
+         return reject("source-offset");
++      }
++      }  // !cache_hit
++      if (decoded_cache) {
++        const uint64_t decode_ns = cache_hit ? 0 :
++            std::chrono::duration_cast<std::chrono::nanoseconds>(
++                std::chrono::steady_clock::now() - decode_begin).count();
++        if (!cache_hit) {
++          decoded_cache->Store(decoded_key, encoded_snapshot,
++                               {destination, size_t(subresource_payload_size)});
++        }
++        const auto stats = decoded_cache->Observe(lookup_ns, decode_ns);
++        if (stats.hits + stats.misses == 1 || (stats.hits + stats.misses) % 128 == 0) {
++          REXLOG_INFO("gta4-texture-decode-cache: hits={} misses={} evictions={} "
++                      "entries={} bytes={} lookup-us={} miss-decode-us={}",
++                      stats.hits, stats.misses, stats.evictions, stats.entries, stats.bytes,
++                      stats.lookup_ns / 1000, stats.decode_ns / 1000);
++        }
+       }
+       }  // cpu_convert
+ 
+--- /dev/null
++++ b/glue/rexglue-sdk-main/src/graphics/gta4_native/decoded_texture_cache.h
+@@ -0,0 +1,95 @@
++#pragma once
++
++#include <algorithm>
++#include <array>
++#include <cstddef>
++#include <cstdint>
++#include <cstring>
++#include <list>
++#include <mutex>
++#include <span>
++#include <vector>
++
++namespace rex::graphics::gta4_native::core {
++
++// Content is stored only in RAM. A hash narrows the search; byte equality is
++// mandatory, so a reused guest address or a hash collision cannot restore old pixels.
++class DecodedTextureCache {
++ public:
++  struct Key {
++    uint64_t hash{};
++    std::array<uint32_t, 12> shape{};
++    bool operator==(const Key&) const = default;
++  };
++  struct Stats {
++    uint64_t hits{}, misses{}, evictions{}, lookup_ns{}, decode_ns{};
++    size_t bytes{}, entries{};
++  };
++
++  explicit DecodedTextureCache(size_t budget = 32 * 1024 * 1024,
++                               size_t max_entries = 128)
++      : budget_(budget), max_entries_(max_entries) {}
++
++  bool Copy(const Key& key, std::span<const uint8_t> encoded, std::span<uint8_t> output) {
++    std::lock_guard guard(mutex_);
++    auto entry = Find(key, encoded, output.size());
++    if (entry == entries_.end()) {
++      ++stats_.misses;
++      return false;
++    }
++    std::memcpy(output.data(), entry->decoded.data(), output.size());
++    entries_.splice(entries_.begin(), entries_, entry);
++    ++stats_.hits;
++    return true;
++  }
++
++  void Store(const Key& key, std::span<const uint8_t> encoded, std::span<const uint8_t> output) {
++    if (encoded.empty() || output.empty() || !max_entries_ ||
++        encoded.size() > budget_ || output.size() > budget_ - encoded.size()) {
++      return;
++    }
++    std::lock_guard guard(mutex_);
++    auto entry = Find(key, encoded, output.size());
++    if (entry != entries_.end()) {
++      entries_.splice(entries_.begin(), entries_, entry);
++      return;
++    }
++    const auto bytes = encoded.size() + output.size();
++    while (entries_.size() >= max_entries_ || stats_.bytes > budget_ - bytes) {
++      stats_.bytes -= entries_.back().encoded.size() + entries_.back().decoded.size();
++      entries_.pop_back();
++      ++stats_.evictions;
++    }
++    entries_.push_front({key, {encoded.begin(), encoded.end()}, {output.begin(), output.end()}});
++    stats_.bytes += bytes;
++    stats_.entries = entries_.size();
++  }
++
++  Stats Observe(uint64_t lookup_ns, uint64_t decode_ns) {
++    std::lock_guard guard(mutex_);
++    stats_.lookup_ns += lookup_ns;
++    stats_.decode_ns += decode_ns;
++    return stats_;
++  }
++
++ private:
++  struct Entry {
++    Key key;
++    std::vector<uint8_t> encoded, decoded;
++  };
++  using Entries = std::list<Entry>;
++
++  Entries::iterator Find(const Key& key, std::span<const uint8_t> encoded, size_t decoded_size) {
++    return std::find_if(entries_.begin(), entries_.end(), [&](const Entry& entry) {
++      return entry.key == key && entry.decoded.size() == decoded_size &&
++             std::ranges::equal(entry.encoded, encoded);
++    });
++  }
++
++  const size_t budget_, max_entries_;
++  std::mutex mutex_;
++  Entries entries_;
++  Stats stats_;
++};
++
++}  // namespace rex::graphics::gta4_native::core
