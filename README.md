@@ -20,6 +20,10 @@ Supply your own lawfully obtained Xbox 360 GTA IV disc image and a matching titl
 
 The MIT license here covers the independently written starter code. ZMOD-derived work keeps the applicable upstream licenses, credits, and notices; it is not relicensed as MIT.
 
+## How the port works
+
+Read the [GTA IV Android runtime map](docs/gta4/android-runtime.md) for the active recompilation pipeline, Android boot, rendering and audio paths, and the evidence required before performance changes.
+
 ## Development checks
 
 Build and run the asset-free Linux checks:
