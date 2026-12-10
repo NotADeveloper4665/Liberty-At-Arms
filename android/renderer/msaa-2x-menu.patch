@@ -1,0 +1,16 @@
+diff --git a/os/android/app/src/main/java/com/libertyrecomp/LauncherActivity.java b/os/android/app/src/main/java/com/libertyrecomp/LauncherActivity.java
+--- a/os/android/app/src/main/java/com/libertyrecomp/LauncherActivity.java
++++ b/os/android/app/src/main/java/com/libertyrecomp/LauncherActivity.java
+@@ -630,9 +630,9 @@
+                     new String[] {"gta4_fsr1_quality"},
+                     new String[] {"Default", "Ultra quality", "Quality", "Balanced", "Performance"},
+                     new String[] {"ultra_quality", "quality", "balanced", "performance"}),
+-            new GraphicsSetting("Anti-aliasing", "Smooths jagged edges",
++            new GraphicsSetting("Anti-aliasing", "2× MSAA requires GPU support and may lower FPS",
+                     new String[] {"gta4_native_anti_aliasing"},
+-                    new String[] {"Default", "Off", "FXAA", "SMAA"},
+-                    new String[] {"off", "fxaa", "smaa"}),
++                    new String[] {"Default", "Off", "FXAA", "SMAA", "2× MSAA"},
++                    new String[] {"off", "fxaa", "smaa", "msaa2x"}),
+             new GraphicsSetting("Frame limit", "30 is the steadiest on most phones",
+                     new String[] {"gta4_frame_limit"},
