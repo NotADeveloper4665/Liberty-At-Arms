@@ -1,6 +1,6 @@
 # Native Linux x86-64 / Vulkan bring-up
 
-This branch tracks a desktop test build separately from the ZMOD-based Android APK. The baseline is the [Liberty Recompiled desktop tree at c44f296](https://github.com/OZORDI/LibertyRecomp/tree/c44f296857d19a8a19a6a36eae98db9a45fe3f9d). We build that tree in a separate local directory and use its native `gta4-native` renderer with the system Vulkan driver. Do not copy the Android loader, ARM64 libraries, Mali defaults or ASTC packs into this build.
+This branch tracks a desktop test build separately from the ZMOD-based Android APK. The baseline is the [Liberty Recompiled desktop tree at c44f296](https://github.com/OZORDI/LibertyRecomp/tree/c44f296857d19a8a19a6a36eae98db9a45fe3f9d). We build that tree in a separate local directory and use its native desktop Plume Vulkan renderer with the system Vulkan driver. Do not copy the Android loader, ARM64 libraries, Mali defaults or ASTC packs into this build.
 
 ## Build and run
 
