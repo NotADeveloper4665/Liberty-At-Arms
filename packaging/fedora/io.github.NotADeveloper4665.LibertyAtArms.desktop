@@ -1,0 +1,8 @@
+[Desktop Entry]
+Name=Liberty-At-Arms (GTA IV)
+Comment=Unofficial native Vulkan port; requires your own GTA IV files
+Type=Application
+Exec=liberty-at-arms
+Icon=applications-games
+Terminal=false
+Categories=Game;
