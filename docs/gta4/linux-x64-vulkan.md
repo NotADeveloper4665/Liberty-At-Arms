@@ -23,3 +23,7 @@ The setup helper populates pinned dependencies in the upstream checkout before c
 - **Game executable:** configure and link the pinned x86-64 target, then inspect missing shared objects and launch in the isolated profile.
 - **Game:** confirm matching local disc/TU installation, actual Intel Vulkan initialization, a rendered in-game frame, then input, audio playback and a save/reload. Record observed blockers rather than claiming success from a build or menu alone.
 - **Shared changes:** after a clean desktop baseline, review and port applicable audio/caching/streaming fixes individually. Keep Android pacing, Mali workarounds and texture conversion out of the desktop baseline.
+
+## Local Fedora RPM
+
+Once the Linux build links, run `bash liberty-desktop/tools/linux-rpm.sh liberty-upstream ./local-rpms` with Fedora's rpm-build, patchelf, binutils, and desktop-file-utils available. Install the resulting local x86-64 package with DNF and launch **Liberty-At-Arms (GTA IV)** from the application menu. The package stages the executable and its linked RexGlue libraries in a private directory. Fedora supplies the system Vulkan loader and other system libraries. The package uses the same separate desktop profile described above. Keep the title-derived binaries local; this branch publishes only the RPM recipe.
