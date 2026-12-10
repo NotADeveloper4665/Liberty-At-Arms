@@ -9,4 +9,10 @@ umask 077
 mkdir -p -- "$profile/data" "$profile/config" "$profile/cache" "$profile/state"
 export XDG_DATA_HOME="$profile/data" XDG_CONFIG_HOME="$profile/config"
 export XDG_CACHE_HOME="$profile/cache" XDG_STATE_HOME="$profile/state"
+# The desktop app uses HOME/.config instead of XDG for its game and saves.
+if [[ -z ${XAUTHORITY:-} && -r "$HOME/.Xauthority" ]]; then
+    export XAUTHORITY="$HOME/.Xauthority"
+fi
+export HOME="$profile/home"
+mkdir -p -- "$HOME/.config"
 exec "$binary" "$@"
